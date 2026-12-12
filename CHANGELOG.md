@@ -1,5 +1,33 @@
 # Changelog
 
+## 1.0.12 — Security: write checks, hidden items, safe saves
+
+Security
+- Upload: the allowed upload types are now checked on the name the file is saved under (`fullpath`), not the browser's file name. Before, a file sent as `a.jpg` with `fullpath=shell.php` got past an images-only list.
+- Upload from URL: the name comes from the address's path without its `?query` (`evil.php?a.jpg` no longer counts as a JPG). It can no longer replace a hidden item or one of the app's own files (settings.php).
+- Extract (zip/tar): archives are unpacked into a private temporary folder first. Only entries that may be written in that place are moved in: no links, no hidden items, no app files, only allowed upload types. An archive that would not fit on the disk is refused.
+- Create, rename, upload and backup now refuse names that are hidden by the settings or that belong to the app (one check, `fm_write_problem()`).
+- Zip/tar, Download as zip and folder copies leave out hidden items and the app's own files found *inside* selected folders. Before, zipping or copying a parent folder carried along `.env`-style hidden files and settings.php (password hashes).
+- With a root folder of `/`, full-path hiding rules and the app's own files now also apply in folder listings and the walkers (paths like `//var/...` didn't match).
+- For users who aren't administrators, the app's own index.php is off limits (not listed, opened, edited or replaced): its code runs with the file manager's rights.
+- Sign-in: an unknown user name now takes as long to answer as a wrong password. A non-string token or user name no longer causes a 500.
+
+Fixes
+- Forms whose text contained both "ajax" and "save" (a rename to `ajax-save.js`, a backup of `save.txt`) were read as an empty JSON request and silently did nothing. The body is now read as JSON only when its Content-Type is application/json (the editor's save).
+- Upload: each piece is checked for a complete write (a full disk was reported as success with a truncated file). A failed final rename is reported. A refused upload no longer creates its folders. The leftover `.part` is removed.
+- Editor backup: saved as `.name.YYYYmmdd-HHMMSS.bak` (a dot file) instead of `name-date.bak`, which websites serving the folder handed out as plain text. It notes when the folder is served by a website.
+- Creating a folder no longer calls mkdir twice.
+
+Also in this release (1.0.11 was never published)
+- **Editor save is atomic:** the content is written to a temporary file next to the original, checked, given its mode
+  and owner, and renamed into place. A full disk no longer leaves a half-written file. A file that disappeared while
+  open answers with an error instead of a page the editor took for "saved".
+- **IP rules** use the connection address. X-Forwarded-For is read only from the new *Trusted proxies* list
+  (addresses/CIDR), right to left. CF-Connecting-IP / Client-IP are never trusted.
+- **Sign out** needs the account menu's form (POST + token), so a link on another site can't sign you out.
+- **Archives:** two archives made in the same second get `-2` instead of replacing each other. They are built under a
+  hidden name and checked (ZIP `close()`, TAR completeness) before they appear. TAR keeps empty folders.
+
 ## 1.0.10 — Move keeps every file type
 
 - **Move no longer refuses files by type.** With *Allowed types when creating or renaming* set (e.g. `php`), moving

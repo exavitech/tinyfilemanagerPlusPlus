@@ -3,7 +3,7 @@
 $CONFIG = '{"lang":"en","error_reporting":false,"show_hidden":true,"hide_Cols":false,"theme":"light"}';
 
 /**
- * Tiny File Manager++ 1.0.10
+ * Tiny File Manager++ 1.0.12
  * A fork of H3K ~ Tiny File Manager V2.6 by CCP Programmers
  * @github https://github.com/prasathmani/tinyfilemanager (original)
  * @github https://github.com/exavitech/tinyfilemanagerPlusPlus (this fork)
@@ -12,7 +12,7 @@ $CONFIG = '{"lang":"en","error_reporting":false,"show_hidden":true,"hide_Cols":f
  */
 
 // version
-define('VERSION', '1.0.10');
+define('VERSION', '1.0.12');
 
 // Hardened hosts list functions in disable_functions. Since PHP 8 a disabled function doesn't exist, so calling it
 // is a fatal error (an @ doesn't help) and the whole app would stop. These stand-ins return what the real function
@@ -187,7 +187,8 @@ function fm_errlog_unread()
  */
 function fm_own_file($path)
 {
-    $p = strtolower(rtrim(str_replace('\\', '/', (string) $path), '/'));
+    // "//var/x" (a root folder of "/" plus a path) is the same file as "/var/x"
+    $p = strtolower(rtrim(preg_replace('#/{2,}#', '/', str_replace('\\', '/', (string) $path)), '/'));
     foreach (array('settings_file', 'passwords_file') as $g) {
         if (!empty($GLOBALS[$g]) && $p === strtolower(str_replace('\\', '/', $GLOBALS[$g]))) return true;
     }
@@ -196,8 +197,99 @@ function fm_own_file($path)
     if (in_array($p, array($sdir . '/.tfmpp-update.json', $sdir . '/.tfmpp-ping', $sdir . '/tfmpp-errors.php', $sdir . '/tfmpp-errors.1.php', $sdir . '/.tfmpp-errors-seen'), true)) return true;
     if (dirname($p) === $sdir && fnmatch('settings.before-import-*.php', basename($p))) return true;
     if (strpos($p, $self . '.') === 0 && substr($p, -4) === '.bak') return true; // the version kept by the updater
+    // for everyone but administrators the app itself is off limits too: its code runs with the file manager's own rights
+    if ($p === $self && !(defined('FM_CAN_CONFIGURE') && FM_CAN_CONFIGURE)) return true;
     if (strpos($p, dirname($self) . '/.' . basename($self) . '.update-') === 0) return true; // a half-written update
+    if (strpos(basename($p), '.tfmpp-tmp-') === 0) return true; // a file being saved or an archive being built
     return false;
+}
+
+/**
+ * Name for a temporary file in $dir ("/dir/.tfmpp-tmp-…"): hidden like the app's other files, and moved into
+ * place only once complete. Leftovers of a crash (older than a day) in that folder are removed on the way.
+ */
+function fm_tmp_name($dir, $ext = '')
+{
+    foreach ((array) @glob(rtrim($dir, '/') . '/.tfmpp-tmp-*') as $old) {
+        if (is_file($old) && !is_link($old) && @filemtime($old) < time() - 86400) @unlink($old);
+    }
+    return rtrim($dir, '/') . '/.tfmpp-tmp-' . bin2hex(random_bytes(8)) . ($ext !== '' ? '.' . $ext : '');
+}
+
+/** Write all of $data through $fp from its start and cut the file there; false if any byte is missing */
+function fm_write_all($fp, $data)
+{
+    $len = strlen($data);
+    $done = 0;
+    while ($done < $len) {
+        $n = @fwrite($fp, $done ? substr($data, $done) : $data);
+        if ($n === false || $n === 0) return false;
+        $done += $n;
+    }
+    if (!@ftruncate($fp, $len) || !@fflush($fp)) return false;
+    if (function_exists('fsync')) @fsync($fp);
+    return true;
+}
+
+/**
+ * Replace a file's content without ever leaving it half-written (full disk, quota, crash): the new content is
+ * written to a temporary file next to it, checked, given the original's mode and owner, and renamed over it.
+ * A file with other hard links, or one whose owner can't be kept, is written in place instead (a rename would
+ * split it from its links / change its owner), and put back as it was if that write fails part-way.
+ * A link is followed, so the link itself stays. Returns '' on success, otherwise the reason.
+ */
+function fm_write_file_safe($file, $data)
+{
+    clearstatcache();
+    $real = realpath($file);
+    if ($real === false || !is_file($real)) return 'That file is no longer here. It may have been moved, renamed or deleted.';
+    $st = @stat($real);
+    if (!$st) return 'The file could not be read before saving.';
+    $kept = 'The file was not saved and is unchanged.';
+    $in_place = $st['nlink'] > 1;
+    if (!$in_place) {
+        $tmp = fm_tmp_name(dirname($real));
+        $fp = @fopen($tmp, 'x');
+        if ($fp) {
+            $ok = fm_write_all($fp, $data);
+            $ok = @fclose($fp) && $ok;
+            if (!$ok) {
+                @unlink($tmp);
+                return 'The file could not be written (is the disk full?). ' . $kept;
+            }
+            @chmod($tmp, $st['mode'] & 07777);
+            if (function_exists('posix_geteuid') && @posix_geteuid() === 0 && ($st['uid'] !== @fileowner($tmp) || $st['gid'] !== @filegroup($tmp))) {
+                if (!fm_fn_disabled('chown')) @chown($tmp, $st['uid']);
+                if (!fm_fn_disabled('chgrp')) @chgrp($tmp, $st['gid']);
+            }
+            clearstatcache();
+            if (@fileowner($tmp) !== $st['uid'] || @filegroup($tmp) !== $st['gid'] || ((@fileperms($tmp) ^ $st['mode']) & 07777)) {
+                // can't give it the same owner or mode: writing in place keeps them
+                @unlink($tmp);
+                $in_place = true;
+            } elseif (@rename($tmp, $real)) {
+                return '';
+            } else {
+                @unlink($tmp);
+                $in_place = true;
+            }
+        } else {
+            $in_place = true; // the folder isn't writable, the file may still be
+        }
+    }
+    // in place: keep the old content to put back if the write breaks off
+    $old = @file_get_contents($real);
+    if ($old === false) return 'The file could not be read before saving. Check its permissions and owner.';
+    $fp = @fopen($real, 'c');
+    if (!$fp) return 'The file could not be written. Check its permissions and owner. ' . $kept;
+    $ok = fm_write_all($fp, $data);
+    if (!$ok) {
+        @rewind($fp);
+        $back = fm_write_all($fp, $old);
+        @fclose($fp);
+        return 'The file could not be written (is the disk full?). ' . ($back ? $kept : 'Putting the old content back failed too: check the file.');
+    }
+    return @fclose($fp) ? '' : 'The file could not be written (is the disk full?).';
 }
 
 /** "/a/b/../c/./d" -> "/a/c/d" (text only, for link targets that don't exist) */
@@ -399,6 +491,11 @@ $ip_ruleset = 'OFF';
 
 // Should users be notified of their block?
 $ip_silent = true;
+
+// Reverse proxies in front of this server (load balancer, Cloudflare...): addresses or ranges (CIDR).
+// Only requests coming from one of them may name the visitor's address in X-Forwarded-For;
+// every other request is judged by its own connection address (REMOTE_ADDR).
+$ip_trusted_proxies = array();
 
 // IP-addresses, both ipv4 and ipv6
 $ip_whitelist = array(
@@ -625,44 +722,19 @@ $root_url = fm_clean_path($root_url);
 defined('FM_ROOT_URL') || define('FM_ROOT_URL', ($is_https ? 'https' : 'http') . '://' . $http_host . (!empty($root_url) ? '/' . $root_url : ''));
 defined('FM_SELF_URL') || define('FM_SELF_URL', ($is_https ? 'https' : 'http') . '://' . $http_host . $_SERVER['PHP_SELF']);
 
-// logout
+// logout: only from the account menu's form (POST + this session's token), so a link on another site can't sign you out
 if (isset($_GET['logout'])) {
-    unset($_SESSION[FM_SESSION_ID]['logged'], $_SESSION[FM_SESSION_ID]['pwd_sig']);
-    unset($_SESSION['token']);
+    if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['token'], $_SESSION['token']) && is_string($_POST['token']) && verifyToken($_POST['token'])) {
+        unset($_SESSION[FM_SESSION_ID]['logged'], $_SESSION[FM_SESSION_ID]['pwd_sig']);
+        unset($_SESSION['token']);
+    }
     fm_redirect(FM_SELF_URL);
 }
 
 // Validate connection IP
 if ($ip_ruleset != 'OFF') {
-    function getClientIP()
-    {
-        if (array_key_exists('HTTP_CF_CONNECTING_IP', $_SERVER)) {
-            return  $_SERVER["HTTP_CF_CONNECTING_IP"];
-        } else if (array_key_exists('HTTP_X_FORWARDED_FOR', $_SERVER)) {
-            return  $_SERVER["HTTP_X_FORWARDED_FOR"];
-        } else if (array_key_exists('REMOTE_ADDR', $_SERVER)) {
-            return $_SERVER['REMOTE_ADDR'];
-        } else if (array_key_exists('HTTP_CLIENT_IP', $_SERVER)) {
-            return $_SERVER['HTTP_CLIENT_IP'];
-        }
-        return '';
-    }
-
-    $clientIp = getClientIP();
-    $proceed = false;
-    $whitelisted = in_array($clientIp, $ip_whitelist);
-    $blacklisted = in_array($clientIp, $ip_blacklist);
-
-    if ($ip_ruleset == 'AND') {
-        if ($whitelisted == true && $blacklisted == false) {
-            $proceed = true;
-        }
-    } else
-    if ($ip_ruleset == 'OR') {
-        if ($whitelisted == true || $blacklisted == false) {
-            $proceed = true;
-        }
-    }
+    $clientIp = fm_client_ip();
+    $proceed = fm_ip_allowed($clientIp, $ip_ruleset, $ip_whitelist, $ip_blacklist);
 
     if ($proceed == false) {
         fm_errlog('signin', 'Connection refused by the address rules (Settings › Network)', '', 'warning', 600);
@@ -699,7 +771,7 @@ if ($use_auth) {
             fm_redirect(FM_SELF_URL);
         }
         unset($pwd_sig);
-    } elseif (isset($_POST['fm_usr'], $_POST['fm_pwd'], $_POST['token'])) {
+    } elseif (isset($_POST['fm_usr'], $_POST['fm_pwd'], $_POST['token']) && is_string($_POST['fm_usr']) && is_string($_POST['fm_pwd'])) {
         // Logging In
         sleep(1);
         if (function_exists('password_verify')) {
@@ -710,6 +782,8 @@ if ($use_auth) {
                 fm_set_msg(sprintf('Signed in as <b>%s</b>.', fm_enc($_POST['fm_usr'])));
                 fm_redirect(FM_SELF_URL);
             } else {
+                // an unknown name skips password_verify(): hash once anyway, so the answer time doesn't tell which names exist
+                if (!isset($auth_users[$_POST['fm_usr']])) password_hash($_POST['fm_pwd'], PASSWORD_DEFAULT);
                 unset($_SESSION[FM_SESSION_ID]['logged']);
                 fm_errlog('signin', (isset($auth_users[$_POST['fm_usr']]) ? 'Wrong password for user "' : 'Unknown user "') . fm_cut((string) $_POST['fm_usr'], 0, 80) . '"', '', 'warning', 60);
                 fm_set_msg('Wrong username or password.', 'error', false);
@@ -829,8 +903,13 @@ $p = isset($_GET['p']) ? $_GET['p'] : (isset($_POST['p']) ? $_POST['p'] : '');
 $p = fm_clean_path($p);
 
 // for ajax request - save
-$input = file_get_contents('php://input');
-$_POST = (strpos($input, 'ajax') != FALSE && strpos($input, 'save') != FALSE) ? json_decode($input, true) : $_POST;
+// the editor saves with a JSON body: read the body as JSON only when it says it is JSON. (Guessing from its text turned
+// ordinary forms that mention "ajax" and "save", e.g. a rename to ajax-save.js, into an empty request.)
+if (isset($_SERVER['CONTENT_TYPE']) && stripos((string) $_SERVER['CONTENT_TYPE'], 'application/json') === 0) {
+    $json_post = json_decode((string) file_get_contents('php://input'), true);
+    $_POST = is_array($json_post) ? $json_post : array();
+    unset($json_post);
+}
 
 // instead globals vars
 define('FM_PATH', $p);
@@ -1181,13 +1260,14 @@ if ((isset($_SESSION[FM_SESSION_ID]['logged'], $auth_users[$_SESSION[FM_SESSION_
         if (!is_dir($path)) {
             fm_redirect(FM_SELF_URL . '?p=');
         }
-        $file = $_GET['edit'];
+        $file = isset($_GET['edit']) && is_string($_GET['edit']) ? $_GET['edit'] : '';
         $file = fm_clean_path($file);
         $file = str_replace('/', '', $file);
         if ($file == '' || !is_file($path . '/' . $file)) {
-            fm_set_msg('That file is no longer here. It may have been moved, renamed or deleted.', 'error');
-            $FM_PATH = FM_PATH;
-            fm_redirect(FM_SELF_URL . '?p=' . urlencode($FM_PATH));
+            // a plain answer, not a redirect: the editor would take the page it lands on for "saved"
+            fm_errlog('action', 'Not saved: the file is no longer there', FM_PATH . '/' . $file, 'error');
+            header("HTTP/1.1 409 Conflict");
+            die('That file is no longer here. It may have been moved, renamed or deleted. Copy your changes before closing the editor.');
         }
         header('X-XSS-Protection:0');
         $file_path = $path . '/' . $file;
@@ -1208,14 +1288,14 @@ if ((isset($_SESSION[FM_SESSION_ID]['logged'], $auth_users[$_SESSION[FM_SESSION_
             $boms = array('UTF-16LE' => "\xFF\xFE", 'UTF-16BE' => "\xFE\xFF");
             $writedata = (isset($boms[$encoding]) ? $boms[$encoding] : '') . $converted;
         }
-        $fd = fopen($file_path, "w");
-        $write_results = @fwrite($fd, $writedata);
-        fclose($fd);
-        if ($write_results === false) {
+        $write_error = fm_write_file_safe($file_path, $writedata);
+        if ($write_error !== '') {
+            fm_errlog('action', 'Not saved: ' . $write_error, FM_PATH . '/' . $file, 'error');
             header("HTTP/1.1 500 Internal Server Error");
-            die("The file could not be written. Check its permissions and owner.");
+            die($write_error);
         }
-        die(true);
+        // the editor marks the file saved only on exactly this answer
+        die('OK');
     }
 
     // backup files
@@ -1226,15 +1306,20 @@ if ((isset($_SESSION[FM_SESSION_ID]['logged'], $auth_users[$_SESSION[FM_SESSION_
             $relativeDirPath = fm_clean_path($_POST['path']);
             $fullPath .= "{$relativeDirPath}/";
         }
-        $date = date("dMy-His");
-        $newFileName = "{$fileName}-{$date}.bak";
+        // ".name.20261212-153000.bak": a dot name, because web servers that serve this folder would hand out
+        // "config.php-….bak" as plain text (source code, passwords); many refuse dot files
+        $newFileName = (dirname($fileName) !== '.' ? dirname($fileName) . '/' : '') . '.' . basename($fileName) . '.' . date('Ymd-His') . '.bak';
         $fullyQualifiedFileName = $fullPath . $fileName;
         try {
-            if (!file_exists($fullyQualifiedFileName)) {
+            if (!is_file($fullyQualifiedFileName)) {
                 throw new Exception('File ' . fm_enc($fileName) . ' not found');
             }
+            $bak_problem = fm_write_problem((!empty($_POST['path']) ? fm_clean_path($_POST['path']) . '/' : '') . $newFileName);
+            if ($bak_problem !== '') {
+                throw new Exception('No backup was made: ' . fm_enc($bak_problem));
+            }
             if (copy($fullyQualifiedFileName, $fullPath . $newFileName)) {
-                echo 'Backup ' . fm_enc($newFileName) . ' created';
+                echo 'Backup ' . fm_enc(basename($newFileName)) . ' created' . (fm_public_url($fullPath . $newFileName) !== false ? '. This folder is served by a website: delete the backup when you no longer need it' : '');
             } else {
                 throw new Exception('Could not copy file ' . fm_enc($fileName));
             }
@@ -1286,17 +1371,13 @@ if ((isset($_SESSION[FM_SESSION_ID]['logged'], $auth_users[$_SESSION[FM_SESSION_
         $use_curl = function_exists('curl_init');
         $temp_file = tempnam(sys_get_temp_dir(), "upload-");
         $fileinfo = new stdClass();
-        $fileinfo->name = trim(urldecode(basename($url)), ".\x00..\x20");
-
-        $allowed = (FM_UPLOAD_EXTENSION) ? fm_ext_list(FM_UPLOAD_EXTENSION) : false;
-        $ext = strtolower(pathinfo($fileinfo->name, PATHINFO_EXTENSION));
-        $isFileAllowed = ($allowed) ? fm_ext_match($ext, $allowed) : true;
-
+        // the saved name: the last part of the address's path (never its ?query, which could fake the type), decoded;
+        // checked exactly as it will be saved: allowed upload types, hidden items, the app's own files
+        $fileinfo->name = basename(trim(urldecode(basename((string) parse_url($url, PHP_URL_PATH))), ".\x00..\x20"));
         $err = false;
-
-        if (!$isFileAllowed) {
-            $err = array("message" => "File extension is not allowed");
-            event_callback(array("fail" => $err));
+        $name_problem = $fileinfo->name === '' || !fm_isvalid_filename($fileinfo->name) ? 'This address doesn\'t end in a usable file name.' : fm_write_problem(FM_PATH . '/' . $fileinfo->name, 'upload');
+        if ($name_problem !== '') {
+            event_callback(array("fail" => array("message" => $name_problem)));
             exit();
         }
 
@@ -1462,6 +1543,11 @@ if (isset($_POST['newfilename'], $_POST['newfile'], $_POST['token']) && !FM_READ
         if (FM_PATH != '') {
             $path .= '/' . FM_PATH;
         }
+        $new_problem = fm_write_problem(FM_PATH . '/' . $new);
+        if ($new_problem !== '') {
+            fm_set_msg($new_problem, 'error');
+            fm_redirect(FM_SELF_URL . '?p=' . urlencode(FM_PATH));
+        }
         if ($type == "file") {
             if (!file_exists($path . '/' . $new)) {
                 if (fm_is_valid_ext($new)) {
@@ -1477,9 +1563,10 @@ if (isset($_POST['newfilename'], $_POST['newfile'], $_POST['token']) && !FM_READ
                 fm_set_msg(sprintf('<b>%s</b> already exists in this folder.', fm_enc($new)), 'alert');
             }
         } else {
-            if (fm_mkdir($path . '/' . $new, false) === true) {
+            $made = fm_mkdir($path . '/' . $new, false);
+            if ($made === true) {
                 fm_set_msg(sprintf('Created folder <b>%s</b>.', fm_enc($new)));
-            } elseif (fm_mkdir($path . '/' . $new, false) === $path . '/' . $new) {
+            } elseif ($made === $path . '/' . $new) {
                 fm_set_msg(sprintf('<b>%s</b> already exists in this folder.', fm_enc($new)), 'alert');
             } else {
                 fm_set_msg(sprintf('Folder <b>%s</b> could not be created. Check the folder permissions.', fm_enc($new)), 'error');
@@ -1635,6 +1722,8 @@ if (isset($_POST['rename_from'], $_POST['rename_to'], $_POST['token']) && !FM_RE
     // rename
     if ($old !== '' && $old === $new) {
         fm_set_msg('The name is the same, so nothing was changed.', 'alert');
+    } elseif ($new !== '' && ($rename_problem = fm_write_problem(FM_PATH . '/' . $new)) !== '') {
+        fm_set_msg($rename_problem, 'error');
     } elseif (fm_isvalid_filename($new) && $old != '' && $new != '') {
         $renamed = fm_rename($path . '/' . $old, $path . '/' . $new);
         if ($renamed) {
@@ -1780,15 +1869,22 @@ if (!empty($_FILES) && !FM_READONLY) {
 
     $filename = $f['file']['name'];
     $tmp_name = $f['file']['tmp_name'];
-    $ext = pathinfo($filename, PATHINFO_FILENAME) != '' ? strtolower(pathinfo($filename, PATHINFO_EXTENSION)) : '';
-    $isFileAllowed = ($allowed) ? fm_ext_match($ext, $allowed) : true;
-
-    if (!fm_isvalid_filename($filename) && !fm_isvalid_filename($fullPathInput)) {
-        $response = array(
-            'status'    => 'error',
-            'info'      => 'This file name has characters that are not allowed: / ? % * : | " < >',
-        );
-        echo json_encode($response);
+    // the file is saved under fullpath (folder uploads keep their structure), so that is the name checked, not the
+    // browser's file name: before, file=a.jpg with fullpath=shell.php got past an images-only list
+    if ($fullPathInput === '') $fullPathInput = fm_clean_path((string) $filename);
+    $ext = pathinfo(basename($fullPathInput), PATHINFO_FILENAME) != '' ? strtolower(pathinfo(basename($fullPathInput), PATHINFO_EXTENSION)) : '';
+    $name_ok = $fullPathInput !== '';
+    foreach (explode('/', $fullPathInput) as $part) {
+        if (!fm_isvalid_filename($part)) $name_ok = false;
+    }
+    if (!$name_ok) {
+        echo json_encode(array('status' => 'error', 'info' => 'This file name has characters that are not allowed: / ? % * : | " < >'));
+        exit();
+    }
+    // own files, hidden items (also any folder on the way), allowed upload types, links outside the root folder
+    $write_problem = fm_write_problem(FM_PATH . '/' . $fullPathInput, 'upload');
+    if ($write_problem !== '') {
+        echo json_encode(array('status' => 'error', 'info' => $write_problem));
         exit();
     }
 
@@ -1796,89 +1892,75 @@ if (!empty($_FILES) && !FM_READONLY) {
     if (is_writable($targetPath)) {
         $fullPath = $path . '/' . $fullPathInput;
         $folder = substr($fullPath, 0, strrpos($fullPath, "/"));
+        $part_file = $fullPath . '.part';
 
-        if (!is_dir($folder)) {
-            mkdir($folder, 0777, true); // the server's umask applies (usually 0755)
-        }
-
-        if (!$isFileAllowed) {
-            $response = array('status' => 'error', 'info' => 'Files of this type are not allowed here.');
-        } elseif (!empty($f['file']['error'])) {
+        if (!empty($f['file']['error'])) {
             $response = array('status' => 'error', 'info' => $f['file']['error'] == UPLOAD_ERR_INI_SIZE || $f['file']['error'] == UPLOAD_ERR_FORM_SIZE ? 'This file is larger than the server allows.' : 'The file did not arrive completely. Try again.');
-        }
-        if (empty($f['file']['error']) && !empty($tmp_name) && $tmp_name != 'none' && $isFileAllowed) {
-            if ($chunkTotal) {
-                $out = @fopen("{$fullPath}.part", $chunkIndex == 0 ? "wb" : "ab");
-                if ($out) {
-                    $in = @fopen($tmp_name, "rb");
-                    if ($in) {
-                        if (PHP_VERSION_ID < 80009) {
-                            // workaround https://bugs.php.net/bug.php?id=81145
-                            do {
-                                for (;;) {
-                                    $buff = fread($in, 4096);
-                                    if ($buff === false || $buff === '') {
-                                        break;
-                                    }
-                                    fwrite($out, $buff);
-                                }
-                            } while (!feof($in));
-                        } else {
-                            stream_copy_to_stream($in, $out);
-                        }
-                        $response = array(
-                            'status'    => 'success',
-                            'info' => "file upload successful"
-                        );
-                    } else {
-                        $response = array(
-                            'status'    => 'error',
-                            'info' => 'The uploaded data could not be read. Try again.'
-                        );
-                    }
-                    @fclose($in);
-                    @fclose($out);
-                    @unlink($tmp_name);
-                } else {
-                    $response = array(
-                        'status'    => 'error',
-                        'info' => 'The file could not be written in this folder. Check its permissions.'
-                    );
-                }
-
-                if ($chunkIndex == $chunkTotal - 1) {
-                    if (file_exists($fullPath)) {
-                        // keep the existing file; save the upload next to it (same subfolder) with a time stamp
-                        $ext_1 = $ext ? '.' . $ext : '';
-                        $fullPathTarget = dirname($fullPath) . '/' . basename($fullPathInput, $ext_1) . '_' . date('ymdHis') . $ext_1;
-                    } else {
-                        $fullPathTarget = $fullPath;
-                    }
-                    rename("{$fullPath}.part", $fullPathTarget);
-                    // tell the page the name the file was saved under
-                    if (isset($response['status']) && $response['status'] === 'success') {
-                        $response['name'] = basename($fullPathTarget);
-                        $response['renamed'] = $fullPathTarget !== $fullPath;
-                    }
-                }
-            } else if (move_uploaded_file($tmp_name, $fullPath)) {
-                // Be sure that the file has been uploaded
-                if (file_exists($fullPath)) {
-                    $response = array(
-                        'status'    => 'success',
-                        'info' => "file upload successful"
-                    );
-                } else {
-                    $response = array(
-                        'status' => 'error',
-                        'info'   => 'The file could not be saved. Try again.'
-                    );
-                }
+        } elseif (empty($tmp_name) || $tmp_name == 'none') {
+            $response = array('status' => 'error', 'info' => 'The file did not arrive completely. Try again.');
+        } elseif (!is_dir($folder) && !@mkdir($folder, 0777, true)) { // the server's umask applies (usually 0755)
+            $response = array('status' => 'error', 'info' => 'The folder for this file could not be created. Check the permissions.');
+        } elseif (is_link($part_file)) {
+            $response = array('status' => 'error', 'info' => 'The file could not be written in this folder.');
+        } else {
+            // every piece is appended to "<name>.part"; the last one moves it into place
+            $out = @fopen($part_file, $chunkIndex == 0 ? "wb" : "ab");
+            $in = $out ? @fopen($tmp_name, "rb") : false;
+            if (!$out) {
+                $response = array('status' => 'error', 'info' => 'The file could not be written in this folder. Check its permissions.');
+            } elseif (!$in) {
+                @fclose($out);
+                $response = array('status' => 'error', 'info' => 'The uploaded data could not be read. Try again.');
             } else {
-                $response = array(
-                    'status'    => 'error',
-                    'info'      => 'The file could not be saved. Try again.',
-                );
+                $want = @filesize($tmp_name);
+                if (PHP_VERSION_ID < 80009) {
+                    // workaround https://bugs.php.net/bug.php?id=81145
+                    $copied = 0;
+                    while (!feof($in)) {
+                        $buff = fread($in, 65536);
+                        if ($buff === false || $buff === '') break;
+                        $n = @fwrite($out, $buff);
+                        if ($n !== strlen($buff)) {
+                            $copied = false;
+                            break;
+                        }
+                        $copied += $n;
+                    }
+                } else {
+                    $copied = @stream_copy_to_stream($in, $out);
+                }
+                // a full disk gives a short count, not false: only every byte counts as received
+                $ok = $copied !== false && $copied === $want && @fflush($out);
+                $ok = @fclose($out) && $ok;
+                @fclose($in);
+                if ($ok) {
+                    $response = array('status' => 'success', 'info' => 'file upload successful');
+                } else {
+                    @unlink($part_file);
+                    $response = array('status' => 'error', 'info' => 'The file could not be written completely (is the disk full?). Try again.');
+                }
+            }
+            @unlink($tmp_name);
+
+            if ($response['status'] === 'success' && $chunkIndex == $chunkTotal - 1) {
+                $fullPathTarget = $fullPath;
+                if (file_exists($fullPath) || is_link($fullPath)) {
+                    // keep the existing file; save the upload next to it (same subfolder) with a time stamp
+                    $ext_1 = $ext ? '.' . $ext : '';
+                    $fullPathTarget = dirname($fullPath) . '/' . basename($fullPathInput, $ext_1) . '_' . date('ymdHis') . $ext_1;
+                    if (file_exists($fullPathTarget) || is_link($fullPathTarget)) {
+                        $free = fm_free_name(dirname($fullPath), basename($fullPathTarget));
+                        $fullPathTarget = $free === false ? '' : dirname($fullPath) . '/' . $free;
+                    }
+                }
+                if ($fullPathTarget === '' || !@rename($part_file, $fullPathTarget)) {
+                    @unlink($part_file);
+                    $response = array('status' => 'error', 'info' => 'The file could not be saved. Try again.');
+                } else {
+                    // tell the page the name the file was saved under
+                    $response['name'] = basename($fullPathTarget);
+                    $response['renamed'] = $fullPathTarget !== $fullPath;
+                }
             }
         }
     } else {
@@ -2081,26 +2163,43 @@ if (isset($_POST['group'], $_POST['token']) && (isset($_POST['zip']) || isset($_
     if (!empty($files)) {
         chdir($path);
 
-        if (count($files) == 1) {
-            $one_file = reset($files);
-            $one_file = basename($one_file);
-            $zipname = $one_file . '_' . date('ymd_His') . '.' . $ext;
-        } else {
-            $zipname = 'archive_' . date('ymd_His') . '.' . $ext;
+        $base = (count($files) == 1 ? basename(reset($files)) : 'archive') . '_' . date('ymd_His');
+        // take the name first, so a second archive made in the same second gets "-2" instead of replacing
+        // (zip) or growing (tar) this one; build it under a hidden name and move it in only once complete
+        $res = false;
+        $zipname = '';
+        for ($n = 1; $n < 100 && $zipname === ''; $n++) {
+            $try = $base . ($n > 1 ? '-' . $n : '') . '.' . $ext;
+            if (file_exists($try) || is_link($try)) continue;
+            $hold = @fopen($try, 'x');
+            if ($hold) {
+                fclose($hold);
+                $zipname = $try;
+            } elseif (!file_exists($try)) {
+                break; // the folder isn't writable
+            }
         }
-
-        if ($ext == 'zip') {
-            $zipper = new FM_Zipper();
-            $res = $zipper->create($zipname, $files);
-        } elseif ($ext == 'tar') {
-            $tar = new FM_Zipper_Tar();
-            $res = $tar->create($zipname, $files);
+        if ($zipname !== '') {
+            $tmp = fm_tmp_name('.', $ext);
+            if ($ext == 'zip') {
+                $zipper = new FM_Zipper();
+                $res = $zipper->create($tmp, $files);
+            } elseif ($ext == 'tar') {
+                $tar = new FM_Zipper_Tar();
+                $res = $tar->create($tmp, $files);
+            }
+            $res = $res && is_file($tmp) && @rename($tmp, $zipname);
+            if (!$res) {
+                @unlink($tmp);
+                @unlink($zipname);
+                $zipname = '';
+            }
         }
 
         if ($res) {
             fm_set_msg(sprintf('Created archive <b>%s</b> with %d %s.', fm_enc($zipname), count($files), count($files) == 1 ? 'item' : 'items'));
         } else {
-            fm_set_msg('The archive could not be created. Check the folder permissions.', 'error');
+            fm_set_msg('The archive could not be created. Check the free space and the folder permissions.' . ($ext == 'tar' ? ' TAR also can\'t hold paths longer than about 100 characters per name: use ZIP for those.' : ''), 'error');
         }
     } else {
         fm_set_msg('Nothing was selected. Tick the items first.', 'alert');
@@ -2147,8 +2246,20 @@ if (isset($_POST['unzip'], $_POST['token']) && !FM_READONLY) {
     if ($isValid) {
         //to folder
         $tofolder = '';
+        // an archive can be far larger unpacked (zip bomb): it must fit on the disk
+        $unpacked = fm_archive_size($zip_path, $ext);
+        $free_disk = @disk_free_space($path);
+        if ($unpacked === false || ($free_disk !== false && $unpacked > $free_disk)) {
+            fm_set_msg($unpacked === false ? sprintf('<b>%s</b> could not be read. The archive may be damaged.', fm_enc($unzip)) : sprintf('<b>%s</b> would need %s unpacked, more than the %s free on the disk.', fm_enc($unzip), fm_get_filesize($unpacked), fm_get_filesize($free_disk)), 'error');
+            fm_redirect(FM_SELF_URL . '?p=' . urlencode(FM_PATH));
+        }
         if (isset($_POST['tofolder'])) {
             $tofolder = fm_archive_basename($zip_path);
+            $folder_problem = fm_write_problem(FM_PATH . '/' . $tofolder);
+            if ($folder_problem !== '') {
+                fm_set_msg('Nothing was extracted. ' . $folder_problem, 'error');
+                fm_redirect(FM_SELF_URL . '?p=' . urlencode(FM_PATH));
+            }
             if (!fm_mkdir($path . '/' . $tofolder, true)) {
                 fm_set_msg(sprintf('Nothing was extracted: a file named <b>%s</b> is already here. Rename it, or extract into this folder instead.', fm_enc($tofolder)), 'error');
                 fm_redirect(FM_SELF_URL . '?p=' . urlencode(FM_PATH));
@@ -2156,27 +2267,32 @@ if (isset($_POST['unzip'], $_POST['token']) && !FM_READONLY) {
             $path .= '/' . $tofolder;
         }
 
-        if ($ext == "zip") {
-            $zipper = new FM_Zipper();
-            $res = $zipper->unzip($zip_path, $path);
-        } elseif ($ext == "tar") {
-            try {
-                $gzipper = new PharData($zip_path);
-                if (@$gzipper->extractTo($path, null, true)) {
-                    $res = true;
-                } else {
+        // unpacked into a private folder first; then only entries that may be written here are moved in (no links,
+        // no hidden items or the app's own files, only allowed upload types)
+        $where = trim(FM_PATH . ($tofolder !== '' ? '/' . $tofolder : ''), '/');
+        $unpack_tmp = fm_tmp_name($path);
+        $res = false;
+        $left_out = 0;
+        if (@mkdir($unpack_tmp, 0700)) {
+            if ($ext == "zip") {
+                $zipper = new FM_Zipper();
+                $res = $zipper->unzip($zip_path, $unpack_tmp);
+            } elseif ($ext == "tar") {
+                try {
+                    $gzipper = new PharData($zip_path);
+                    $res = (bool) @$gzipper->extractTo($unpack_tmp, null, true);
+                } catch (Exception $e) {
                     $res = false;
                 }
-            } catch (Exception $e) {
-                $res = false;
             }
-        } else {
-            $res = false;
+            if ($res) {
+                list($placed, $left_out) = fm_unpack_place($unpack_tmp, $path, $where);
+            }
+            fm_rdelete($unpack_tmp);
         }
-
-        $where = trim(FM_PATH . ($tofolder !== '' ? '/' . $tofolder : ''), '/');
         if ($res) {
-            fm_set_msg(sprintf('Extracted <b>%s</b> into <b>%s</b>.', fm_enc($unzip), fm_enc('/' . $where)));
+            fm_set_msg(sprintf('Extracted <b>%s</b> into <b>%s</b>.', fm_enc($unzip), fm_enc('/' . $where))
+                . ($left_out ? sprintf(' %d %s left out: links, hidden names, the file manager\'s own files or types that aren\'t allowed here.', $left_out, $left_out == 1 ? 'item was' : 'items were') : ''), $left_out ? 'alert' : 'ok');
         } else {
             fm_set_msg(sprintf('<b>%s</b> could not be extracted. The archive may be damaged, or the folder not writable.', fm_enc($unzip)), 'error');
         }
@@ -2705,7 +2821,7 @@ if (isset($_GET['settings']) && FM_CAN_CONFIGURE) {
     }
     $set_js = array();
     foreach ($set_flat as $k => $def) {
-        $set_js[$k] = array('type' => $def['type'], 'tab' => $def['tab'], 'value' => $set_current[$k], 'default' => $fm_defaults[$k]);
+        $set_js[$k] = array('type' => $def['type'], 'tab' => $def['tab'], 'value' => $set_current[$k], 'default' => $fm_defaults[$k], 'cidr' => !empty($def['cidr']));
     }
     $set_esc = function ($t) {
         return htmlspecialchars($t, ENT_QUOTES, 'UTF-8');
@@ -3443,6 +3559,11 @@ if (isset($_GET['settings']) && FM_CAN_CONFIGURE) {
                 if (v.indexOf(':') !== -1 && /^[0-9a-f:.]+$/i.test(v)) { try { new URL('http://[' + v + ']'); return 'IPv6'; } catch (e) {} }
                 return '';
             }
+            // "10.0.0.0/8" -> "IPv4 range", "2400:cb00::/32" -> "IPv6 range"
+            function ipRange(v) {
+                var m = /^([^\/]+)\/(\d{1,3})$/.exec(v), k = m ? ipKind(m[1]) : '';
+                return k && +m[2] <= (k === 'IPv4' ? 32 : 128) ? k + ' range' : '';
+            }
             function cleanExt(v) { return v.trim().toLowerCase().replace(/^\*?\./, ''); }
             // an extension, or a wildcard pattern for one (htm*, jp?g, [ct]sv) - but not just "*"
             function extOk(v) { return /^[a-z0-9_*?\[\]-]{1,20}$/.test(v) && !/^[*?]+$/.test(v); }
@@ -3640,6 +3761,12 @@ if (isset($_GET['settings']) && FM_CAN_CONFIGURE) {
                 var t = S[k].type, label = rowOf(k).querySelector('.fm-set-label').textContent.trim();
                 if (t === 'csv') return extEditor(k);
                 if (t === 'map') return mapEditor(k);
+                if (t === 'ips' && S[k].cidr) return rowsEditor(k, {
+                    title: '<i class="fa fa-globe" aria-hidden="true"></i> ' + esc(label), placeholder: 'e.g. 10.0.0.5, 173.245.48.0/20 or 2400:cb00::/32',
+                    hint: 'One IPv4 or IPv6 address, or a range like 10.0.0.0/8. Press Enter to add.', empty: 'No proxies: every visitor is judged by their own connection address.',
+                    check: function(x) { return ipKind(x) || ipRange(x) ? '' : 'Not an IPv4 or IPv6 address or range'; }, badge: function(x) { return ipKind(x) || ipRange(x); },
+                    note: 'Add only proxies you run or trust. A request from any other address that sends X-Forwarded-For is judged by its real connection address.'
+                });
                 if (t === 'ips') return rowsEditor(k, {
                     title: '<i class="fa fa-globe" aria-hidden="true"></i> ' + esc(label), placeholder: 'e.g. 192.168.1.20 or 2001:db8::1',
                     hint: 'One IPv4 or IPv6 address. Press Enter to add.', empty: 'No addresses yet.',
@@ -6109,10 +6236,7 @@ function print_external($key)
  */
 function verifyToken($token)
 {
-    if (hash_equals($_SESSION['token'], $token)) {
-        return true;
-    }
-    return false;
+    return is_string($token) && isset($_SESSION['token']) && is_string($_SESSION['token']) && hash_equals($_SESSION['token'], $token);
 }
 
 /**
@@ -6202,6 +6326,8 @@ function fm_rcopy($path, $dest, $upd = true, $force = true)
         $objects = array_diff(scandir($path), ['.', '..']);
 
         foreach ($objects as $file) {
+            // hidden items and the app's own files stay behind: at the new place the rules that hide them may not match
+            if (!fm_walk_keep("$path/$file")) continue;
             if (!fm_rcopy("$path/$file", "$dest/$file", $upd, $force)) {
                 return false;
             }
@@ -7084,7 +7210,7 @@ function fm_is_exclude_items($name, $path)
         }
     }
     $lname = strtolower($name);
-    $lpath = strtolower(rtrim(str_replace('\\', '/', $path), '/'));
+    $lpath = strtolower(rtrim(preg_replace('#/{2,}#', '/', str_replace('\\', '/', $path)), '/'));
     // the app's own files (settings.php and passwords.php hold every password hash): never shown, opened or changed
     if (fm_own_file($lpath)) return false;
     foreach ($rules as $r) {
@@ -7115,6 +7241,101 @@ function fm_path_hidden($rel)
         if (!fm_is_exclude_items($part, $acc)) return true;
     }
     return false;
+}
+
+/**
+ * May an item be created or replaced at $rel (relative to the root folder)? '' if so, otherwise the reason.
+ * Never one of the app's own files, nothing hidden by the settings (or inside a hidden folder), for everyone but
+ * administrators nothing through a link that leads outside the root folder, and with $types 'upload' or 'file' only
+ * the allowed file types (Settings > Files). Every action that picks a name to write checks it here.
+ */
+function fm_write_problem($rel, $types = '')
+{
+    $rel = trim(preg_replace('#/{2,}#', '/', str_replace('\\', '/', (string) $rel)), '/');
+    $name = basename($rel);
+    if ($rel === '' || $name === '.' || $name === '..') return 'That name is not allowed.';
+    $abs = rtrim(FM_ROOT_PATH, '/') . '/' . $rel;
+    if (fm_own_file($abs)) return 'That name belongs to the file manager itself, so nothing can be written there.';
+    if (fm_path_hidden($rel)) return 'That name is hidden by the settings, so nothing can be written there.';
+    if (!FM_CAN_CONFIGURE && fm_path_escapes($abs)) return 'That place is a link to somewhere outside your folder.';
+    if ($types === 'upload') {
+        $list = FM_UPLOAD_EXTENSION ? fm_ext_list(FM_UPLOAD_EXTENSION) : false;
+        // a name that is only an extension (".htaccess") has none
+        $ext = pathinfo($name, PATHINFO_FILENAME) !== '' ? strtolower(pathinfo($name, PATHINFO_EXTENSION)) : '';
+        if ($list && !fm_ext_match($ext, $list)) return 'Files of this type are not allowed here.';
+    } elseif ($types === 'file' && !fm_is_valid_ext($name)) {
+        return 'Files of this type are not allowed here.';
+    }
+    return '';
+}
+
+/**
+ * Should an item found inside a folder that is being archived or copied go along? Not when it is hidden by the
+ * settings or one of the app's own files. A relative $p is relative to the open folder (the archive handlers chdir there).
+ */
+function fm_walk_keep($p)
+{
+    $p = (string) $p;
+    if ($p === '' || $p[0] !== '/') $p = rtrim(FM_ROOT_PATH, '/') . (FM_PATH !== '' ? '/' . FM_PATH : '') . '/' . $p;
+    return fm_is_exclude_items(basename($p), $p);
+}
+
+/** Total unpacked size of a zip or tar archive, or false when it can't be read */
+function fm_archive_size($file, $ext)
+{
+    $sum = 0;
+    try {
+        if ($ext === 'zip') {
+            $z = new ZipArchive();
+            if ($z->open($file) !== true) return false;
+            for ($i = 0; $i < $z->numFiles; $i++) {
+                $st = $z->statIndex($i);
+                if ($st) $sum += $st['size'];
+            }
+            $z->close();
+        } else {
+            foreach (new RecursiveIteratorIterator(new PharData($file)) as $f) $sum += $f->getSize();
+        }
+    } catch (Exception $e) {
+        return false;
+    }
+    return $sum;
+}
+
+/**
+ * Move what an archive unpacked into $tmp (a private folder) to $dest_abs ($dest_rel from the root folder), entry by
+ * entry: links are dropped, and every name must pass fm_write_problem() (own files, hidden items, allowed upload types).
+ * Same-named files are replaced (as extracting always did), a folder is merged. Returns array(moved, left out).
+ */
+function fm_unpack_place($tmp, $dest_abs, $dest_rel)
+{
+    $moved = 0;
+    $skipped = 0;
+    $items = @scandir($tmp);
+    foreach (is_array($items) ? $items : array() as $n) {
+        if ($n === '.' || $n === '..') continue;
+        $from = $tmp . '/' . $n;
+        $to = rtrim($dest_abs, '/') . '/' . $n;
+        $rel = trim($dest_rel . '/' . $n, '/');
+        if (is_link($from) || (!is_dir($from) && !is_file($from))) {
+            $skipped++;
+            continue;
+        }
+        if (is_dir($from)) {
+            if (fm_write_problem($rel) !== '' || is_link($to) || (file_exists($to) && !is_dir($to)) || (!is_dir($to) && !@mkdir($to, 0777))) {
+                $skipped += 1;
+                continue;
+            }
+            list($m, $s) = fm_unpack_place($from, $to, $rel);
+            $moved += $m;
+            $skipped += $s;
+        } elseif (fm_write_problem($rel, 'upload') !== '' || is_dir($to) || !@rename($from, $to)) {
+            $skipped++;
+        } else {
+            $moved++;
+        }
+    }
+    return array($moved, $skipped);
 }
 
 /**
@@ -9680,6 +9901,7 @@ function fm_settings_schema()
             'ip_ruleset' => array('type' => 'select', 'label' => 'Address rules', 'desc' => 'Use the two lists below to limit who can connect.', 'options' => array('OFF' => 'Off: allow every address', 'AND' => 'Allow list only, minus the block list', 'OR' => 'Allow list, or anything not blocked'), 'danger' => 'Rules that would block your own address are refused.'),
             'ip_whitelist' => array('type' => 'ips', 'label' => 'Allow list', 'desc' => 'IPv4 or IPv6 addresses the rules treat as allowed.'),
             'ip_blacklist' => array('type' => 'ips', 'label' => 'Block list', 'desc' => 'IPv4 or IPv6 addresses the rules treat as blocked.'),
+            'ip_trusted_proxies' => array('type' => 'ips', 'cidr' => true, 'label' => 'Trusted proxies', 'desc' => 'Proxies or Cloudflare ranges allowed to pass on the visitor\'s address.'),
             'ip_silent' => array('type' => 'bool', 'label' => 'Hide the reason from blocked visitors', 'desc' => 'They get an empty page instead of "access denied".'),
         )),
         'advanced' => array('Advanced', 'fa-wrench', 'Only needed when the defaults don\'t match how the server is set up.', array(
@@ -9884,7 +10106,7 @@ function fm_setting_clean($key, $def, $v, $strict = false)
                 $item = trim($item);
                 if ($item === '') continue;
                 if (strlen($item) > 255) return $fail('Line too long: ' . substr($item, 0, 30) . '…');
-                if ($def['type'] === 'ips' && !filter_var($item, FILTER_VALIDATE_IP)) return $fail('"' . $item . '" is not an IPv4 or IPv6 address.');
+                if ($def['type'] === 'ips' && !filter_var($item, FILTER_VALIDATE_IP) && !(!empty($def['cidr']) && fm_ip_range_ok($item))) return $fail('"' . $item . '" is not an IPv4 or IPv6 address' . (!empty($def['cidr']) ? ' or range (e.g. 10.0.0.0/8).' : '.'));
                 if (!empty($def['no_match_all']) && preg_match('#^/?[*/]*$#', $item)) return $fail('"' . $item . '" would hide everything.');
                 if (!in_array($item, $out, true)) $out[] = $item;
             }
@@ -10103,21 +10325,76 @@ function fm_settings_write($settings, $users)
     return $ok;
 }
 
-/** Address of the visitor, worked out like the IP rules do */
-function fm_client_ip()
+/**
+ * Address of the visitor, as the IP rules judge it: the connection address (REMOTE_ADDR). Only when the
+ * connection comes from a trusted proxy is X-Forwarded-For read, from the right (the hop nearest to us)
+ * to the first address that isn't a trusted proxy itself. Headers from anyone else are never believed.
+ * $trusted: the proxy list to judge with (Settings checks the list being saved); null = the current one.
+ */
+function fm_client_ip($trusted = null)
 {
-    foreach (array('HTTP_CF_CONNECTING_IP', 'HTTP_X_FORWARDED_FOR', 'REMOTE_ADDR', 'HTTP_CLIENT_IP') as $k) {
-        if (array_key_exists($k, $_SERVER)) return $_SERVER[$k];
+    $ip = isset($_SERVER['REMOTE_ADDR']) ? (string) $_SERVER['REMOTE_ADDR'] : '';
+    if ($trusted === null) $trusted = isset($GLOBALS['ip_trusted_proxies']) ? $GLOBALS['ip_trusted_proxies'] : array();
+    if ($ip === '' || empty($trusted) || !fm_ip_in_list($ip, $trusted) || empty($_SERVER['HTTP_X_FORWARDED_FOR'])) return $ip;
+    foreach (array_reverse(explode(',', (string) $_SERVER['HTTP_X_FORWARDED_FOR'])) as $hop) {
+        $hop = trim($hop);
+        if (!filter_var($hop, FILTER_VALIDATE_IP)) break; // garbage: keep the last address we could vouch for
+        $ip = $hop;
+        if (!fm_ip_in_list($hop, $trusted)) break;
     }
-    return '';
+    return $ip;
+}
+
+/** Binary form of an address; an IPv4 address written as IPv6 (::ffff:1.2.3.4) counts as the IPv4 one */
+function fm_ip_bin($ip)
+{
+    $b = @inet_pton(trim((string) $ip));
+    if ($b === false) return false;
+    if (strlen($b) === 16 && substr($b, 0, 12) === str_repeat("\0", 10) . "\xff\xff") $b = substr($b, 12);
+    return $b;
+}
+
+/** "10.0.0.0/8", "2400:cb00::/32" */
+function fm_ip_range_ok($v)
+{
+    if (!preg_match('#^([^/]+)/(\d{1,3})$#', (string) $v, $m) || !filter_var($m[1], FILTER_VALIDATE_IP)) return false;
+    return (int) $m[2] <= (strpos($m[1], ':') !== false ? 128 : 32);
+}
+
+/** Is $ip one of the addresses or inside one of the ranges in $list (compared as numbers, so any IPv6 spelling matches) */
+function fm_ip_in_list($ip, $list)
+{
+    $bin = fm_ip_bin($ip);
+    if ($bin === false) return false;
+    foreach ((array) $list as $e) {
+        $e = (string) $e;
+        $bits = null;
+        if (strpos($e, '/') !== false) {
+            list($e, $bits) = explode('/', $e, 2);
+            $bits = (int) $bits;
+        }
+        $net = fm_ip_bin($e);
+        if ($net === false || strlen($net) !== strlen($bin)) continue;
+        if ($bits === null || $bits >= strlen($bin) * 8) {
+            if ($net === $bin) return true;
+            continue;
+        }
+        $full = intdiv($bits, 8);
+        if (substr($net, 0, $full) !== substr($bin, 0, $full)) continue;
+        $rest = $bits % 8;
+        if ($rest === 0) return true;
+        $mask = (0xFF << (8 - $rest)) & 0xFF;
+        if ((ord($net[$full]) & $mask) === (ord($bin[$full]) & $mask)) return true;
+    }
+    return false;
 }
 
 /** Would $ip get in under these IP rules (same logic as the check at start-up) */
 function fm_ip_allowed($ip, $ruleset, $white, $black)
 {
     if ($ruleset === 'OFF') return true;
-    $w = in_array($ip, (array) $white);
-    $b = in_array($ip, (array) $black);
+    $w = fm_ip_in_list($ip, $white);
+    $b = fm_ip_in_list($ip, $black);
     return $ruleset === 'AND' ? ($w && !$b) : ($w || !$b);
 }
 
@@ -10189,7 +10466,7 @@ function fm_settings_save_request($in)
         if ($eff['upload_chunk_size_bytes'] > $eff['max_upload_size_bytes']) {
             $errors['upload_chunk_size_bytes'] = 'Can\'t be larger than the largest upload.';
         }
-        $ip = fm_client_ip();
+        $ip = fm_client_ip($eff['ip_trusted_proxies']);
         if (!fm_ip_allowed($ip, $eff['ip_ruleset'], $eff['ip_whitelist'], $eff['ip_blacklist'])) {
             $errors['ip_ruleset'] = 'These rules would block your own address (' . $ip . '). Add it to the allow list first.';
         }
@@ -10317,9 +10594,9 @@ function fm_settings_import($raw, $apply, $password)
         $eff['max_upload_size_bytes'] = $cur['max_upload_size_bytes'];
         $res['warnings'][] = 'The upload sizes in the file don\'t fit together, so they stay as they are now.';
     }
-    $ip = fm_client_ip();
+    $ip = fm_client_ip($eff['ip_trusted_proxies']);
     if (!fm_ip_allowed($ip, $eff['ip_ruleset'], $eff['ip_whitelist'], $eff['ip_blacklist'])) {
-        foreach (array('ip_ruleset', 'ip_whitelist', 'ip_blacklist') as $k) $eff[$k] = $cur[$k];
+        foreach (array('ip_ruleset', 'ip_whitelist', 'ip_blacklist', 'ip_trusted_proxies') as $k) $eff[$k] = $cur[$k];
         $res['warnings'][] = 'The address rules in the file would block your own address (' . $ip . '), so they stay as they are now.';
     }
     $store = array();
@@ -10986,23 +11263,20 @@ class FM_Zipper
         if ($res !== true) {
             return false;
         }
-        if (is_array($files)) {
-            foreach ($files as $f) {
-                $f = fm_clean_path($f);
-                if (!$this->addFileOrDir($f)) {
-                    $this->zip->close();
-                    return false;
-                }
+        foreach ((array) $files as $f) {
+            if (!$this->addFileOrDir(fm_clean_path($f))) {
+                // nothing half-made is left behind
+                @$this->zip->close();
+                @unlink($filename);
+                return false;
             }
-            $this->zip->close();
-            return true;
-        } else {
-            if ($this->addFileOrDir($files)) {
-                $this->zip->close();
-                return true;
-            }
+        }
+        // the archive is only written here: a full disk or a file that vanished shows up as false
+        if (!@$this->zip->close()) {
+            @unlink($filename);
             return false;
         }
+        return true;
     }
 
     /**
@@ -11053,6 +11327,8 @@ class FM_Zipper
         if (is_array($objects)) {
             foreach ($objects as $file) {
                 if ($file != '.' && $file != '..') {
+                    // hidden items and the app's own files never go into an archive
+                    if (!fm_walk_keep($path . '/' . $file)) continue;
                     // linked folders are left out: a link back to a parent folder would never end
                     if (is_dir($path . '/' . $file) && !is_link($path . '/' . $file)) {
                         if (!$this->addDir($path . '/' . $file)) {
@@ -11072,11 +11348,39 @@ class FM_Zipper
 }
 
 /**
+ * Is this tar file complete: every header and its data present up to the end-of-archive block, and $entries
+ * entries in it (long-name and extended headers not counted)
+ */
+function fm_tar_complete($file, $entries)
+{
+    clearstatcache();
+    $size = @filesize($file);
+    $fp = $size ? @fopen($file, 'rb') : false;
+    if (!$fp) return false;
+    $pos = 0;
+    $n = 0;
+    $end = false;
+    while ($pos + 512 <= $size && fseek($fp, $pos) === 0) {
+        $h = fread($fp, 512);
+        if (!is_string($h) || strlen($h) !== 512) break;
+        if (trim($h, "\0") === '') {
+            $end = true;
+            break;
+        }
+        if (!in_array($h[156], array('L', 'K', 'x', 'g'), true)) $n++;
+        $pos += 512 + (int) ceil(octdec(trim(substr($h, 124, 12), " \0")) / 512) * 512;
+    }
+    fclose($fp);
+    return $end && $n === (int) $entries;
+}
+
+/**
  * Class to work with Tar files (using PharData)
  */
 class FM_Zipper_Tar
 {
     private $tar;
+    private $added = 0;
 
     public function __construct()
     {
@@ -11091,21 +11395,28 @@ class FM_Zipper_Tar
      */
     public function create($filename, $files)
     {
-        $this->tar = new PharData($filename);
-        if (is_array($files)) {
-            foreach ($files as $f) {
-                $f = fm_clean_path($f);
-                if (!$this->addFileOrDir($f)) {
+        $this->added = 0;
+        try {
+            $this->tar = new PharData($filename);
+            foreach ((array) $files as $f) {
+                if (!$this->addFileOrDir(fm_clean_path($f))) {
+                    $this->tar = null;
+                    @unlink($filename);
                     return false;
                 }
             }
-            return true;
-        } else {
-            if ($this->addFileOrDir($files)) {
-                return true;
-            }
+        } catch (Exception $e) {
+            $this->tar = null;
+            @unlink($filename);
             return false;
         }
+        $this->tar = null;
+        // PharData doesn't report a write that failed part-way (full disk): check the file itself
+        if (!fm_tar_complete($filename, $this->added)) {
+            @unlink($filename);
+            return false;
+        }
+        return true;
     }
 
     /**
@@ -11136,6 +11447,7 @@ class FM_Zipper_Tar
         if (is_file($filename)) {
             try {
                 $this->tar->addFile($filename);
+                $this->added++;
                 return true;
             } catch (Exception $e) {
                 return false;
@@ -11153,10 +11465,21 @@ class FM_Zipper_Tar
      */
     private function addDir($path)
     {
+        // the folder itself too, so empty folders come back when the archive is extracted
+        try {
+            $this->tar->addEmptyDir($path);
+            // with the folder's own permissions (PharData would record 0777)
+            $this->tar[$path]->chmod(fileperms($path) & 0777);
+            $this->added++;
+        } catch (Exception $e) {
+            return false;
+        }
         $objects = scandir($path);
         if (is_array($objects)) {
             foreach ($objects as $file) {
                 if ($file != '.' && $file != '..') {
+                    // hidden items and the app's own files never go into an archive
+                    if (!fm_walk_keep($path . '/' . $file)) continue;
                     // linked folders are left out: a link back to a parent folder would never end
                     if (is_dir($path . '/' . $file) && !is_link($path . '/' . $file)) {
                         if (!$this->addDir($path . '/' . $file)) {
@@ -11165,6 +11488,7 @@ class FM_Zipper_Tar
                     } elseif (is_file($path . '/' . $file) && fm_link_inside($path . '/' . $file)) {
                         try {
                             $this->tar->addFile($path . '/' . $file);
+                            $this->added++;
                         } catch (Exception $e) {
                             return false;
                         }
@@ -11401,7 +11725,10 @@ function fm_show_nav_path($path, $show_bulk = false)
                                 <button type="button" class="fm-update-btn<?php echo $fm_upd_new ? ' has-update' : '' ?>" id="js-update-btn"><?php if ($fm_upd_new): ?><i class="fa fa-arrow-circle-up" aria-hidden="true"></i> <span>Update to <?php echo fm_enc($fm_upd['latest']) ?></span><?php else: ?><i class="fa fa-refresh" aria-hidden="true"></i> <span>Check for updates</span><?php endif ?></button>
                                 <?php endif ?>
                             </div>
-                            <a class="dropdown-item fm-account-signout" href="?logout=1"><i class="fa fa-sign-out" aria-hidden="true"></i> <?php echo lng('Logout') ?></a>
+                            <form method="post" action="?logout=1" class="fm-account-signout-form">
+                                <input type="hidden" name="token" value="<?php echo fm_enc($_SESSION['token']) ?>">
+                                <button type="submit" class="dropdown-item fm-account-signout"><i class="fa fa-sign-out" aria-hidden="true"></i> <?php echo lng('Logout') ?></button>
+                            </form>
                         </div>
                     </div>
                 </div>
@@ -19982,8 +20309,16 @@ function fm_show_theme_css()
                 border-top: 1px solid var(--fm-line);
             }
 
+            .fm-account-signout-form {
+                margin: 0;
+            }
+
             .fm-topbar .fm-account-signout,
             .fm-topbar .fm-account-signout:visited {
+                width: 100%;
+                border: 0;
+                background: none;
+                text-align: start;
                 display: flex;
                 align-items: center;
                 gap: 10px;
@@ -22650,6 +22985,11 @@ function fm_show_header_login()
                         data: JSON.stringify(data),
                         contentType: "application/json; charset=utf-8",
                         success: function(mes) {
+                            // only the server's own "OK" counts: a sign-in or error page that came back instead means not saved
+                            if (mes !== 'OK') {
+                                toast('Not saved: ' + $('<div>').text(typeof mes === 'string' && mes !== '' && mes.length < 300 && mes.indexOf('<') === -1 ? mes : 'the server gave an unexpected answer. Copy your changes before closing the editor.').html(), 'error');
+                                return;
+                            }
                             toast("<?php echo lng("Saved Successfully"); ?>");
                             if (window.fmEditor) {
                                 if (encoding === 'UTF-8' && window.fmEditor.encoding !== 'UTF-8') {
