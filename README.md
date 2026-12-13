@@ -50,6 +50,8 @@ Drop `tinyfilemanager.php` on a PHP server, open it, create the admin account an
 | ![First-run setup](docs/screenshots/first-run-setup.png) | ![Settings](docs/screenshots/settings.png) |
 | ![List editor](docs/screenshots/settings-list-editor.png) | ![Change password](docs/screenshots/change-password.png) |
 | ![Dark theme](docs/screenshots/files-dark.png) | ![Users in the dark theme](docs/screenshots/settings-dark.png) |
+| ![File properties](docs/screenshots/properties-file.png) | ![Folder properties with the size of everything inside](docs/screenshots/properties-folder.png) |
+| ![Folder sizes in the list](docs/screenshots/folder-sizes-dark.png) | ![Properties of a selection](docs/screenshots/properties-selection-dark.png) |
 
 ## Requirements
 
