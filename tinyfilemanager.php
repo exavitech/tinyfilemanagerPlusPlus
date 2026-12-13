@@ -3,7 +3,7 @@
 $CONFIG = '{"lang":"en","error_reporting":false,"show_hidden":true,"hide_Cols":false,"theme":"light"}';
 
 /**
- * Tiny File Manager++ 1.0.12
+ * Tiny File Manager++ 1.0.13
  * A fork of H3K ~ Tiny File Manager V2.6 by CCP Programmers
  * @github https://github.com/prasathmani/tinyfilemanager (original)
  * @github https://github.com/exavitech/tinyfilemanagerPlusPlus (this fork)
@@ -12,7 +12,7 @@ $CONFIG = '{"lang":"en","error_reporting":false,"show_hidden":true,"hide_Cols":f
  */
 
 // version
-define('VERSION', '1.0.12');
+define('VERSION', '1.0.13');
 
 // Hardened hosts list functions in disable_functions. Since PHP 8 a disabled function doesn't exist, so calling it
 // is a fatal error (an @ doesn't help) and the whole app would stop. These stand-ins return what the real function
@@ -194,7 +194,7 @@ function fm_own_file($path)
     }
     $sdir = strtolower(str_replace('\\', '/', dirname(isset($GLOBALS['settings_file']) ? $GLOBALS['settings_file'] : __FILE__)));
     $self = strtolower(str_replace('\\', '/', __FILE__));
-    if (in_array($p, array($sdir . '/.tfmpp-update.json', $sdir . '/.tfmpp-ping', $sdir . '/tfmpp-errors.php', $sdir . '/tfmpp-errors.1.php', $sdir . '/.tfmpp-errors-seen'), true)) return true;
+    if (in_array($p, array($sdir . '/.tfmpp-update.json', $sdir . '/.tfmpp-ping', $sdir . '/tfmpp-errors.php', $sdir . '/tfmpp-errors.1.php', $sdir . '/.tfmpp-errors-seen', $sdir . '/.tfmpp-signin.php', $sdir . '/.tfmpp-setup-code.php'), true)) return true;
     if (dirname($p) === $sdir && fnmatch('settings.before-import-*.php', basename($p))) return true;
     if (strpos($p, $self . '.') === 0 && substr($p, -4) === '.bak') return true; // the version kept by the updater
     // for everyone but administrators the app itself is off limits too: its code runs with the file manager's own rights
@@ -377,7 +377,8 @@ $use_auth = true;
 // Users: array('Username' => 'Password', 'Username2' => 'Password2', ...)
 // Generate secure password hash - https://tinyfilemanager.github.io/docs/pwd.html
 $auth_users = array(
-    // empty: the first visit shows a setup screen that creates the admin account (saved in settings.php).
+    // empty: the first visit shows a setup screen that creates the admin account (saved in settings.php);
+    // it asks for the one-time code that it writes to .tfmpp-setup-code.php next to index.php.
     // To define users here instead: 'name' => password_hash('password', PASSWORD_DEFAULT)
 );
 
@@ -453,6 +454,10 @@ $logo_dark_path = 'assets/logo-dark.svg';
 // Server tools: the Environment page (system info, services, logs) and switching cron jobs / timers on and off.
 // They run server commands, so they are off until a full-access user switches them on in Settings > Access
 $server_tools = false;
+
+// Failed sign-ins: after this many tries an address (and, at four times as many from any address, a user name)
+// must wait. 'strict' = 3 tries then 30 minutes, 'normal' = 5 then 15, 'relaxed' = 10 then 10, 'off'
+$signin_limit = 'normal';
 
 // Updates: once a day, when an admin opens a page, ask GitHub Releases whether a newer version exists
 // (a dot on the account menu shows it). "Check for updates" in the account menu always works.
@@ -753,7 +758,7 @@ if (isset($_GET['fm_asset'])) {
     fm_send_image(isset($asset_map[$_GET['fm_asset']]) ? (string) $asset_map[$_GET['fm_asset']] : '');
 }
 
-// First run: sign-in is on but no user exists yet, so the first visitor creates the admin account
+// First run: sign-in is on but no user exists yet: whoever has the setup code from the server creates the admin account
 if ($use_auth && empty($auth_users)) {
     fm_first_run_setup();
 }
@@ -774,8 +779,15 @@ if ($use_auth) {
     } elseif (isset($_POST['fm_usr'], $_POST['fm_pwd'], $_POST['token']) && is_string($_POST['fm_usr']) && is_string($_POST['fm_pwd'])) {
         // Logging In
         sleep(1);
+        // too many failed tries from this address, or for this name: not even checked (the answer would tell)
+        if (($signin_wait = fm_signin_guard($_POST['fm_usr'])) > 0) {
+            fm_errlog('signin', 'Sign-in refused for "' . fm_cut((string) $_POST['fm_usr'], 0, 80) . '": too many failed tries', '', 'warning', 300);
+            fm_set_msg(fm_signin_wait_text($signin_wait), 'error', false);
+            fm_redirect(FM_SELF_URL);
+        }
         if (function_exists('password_verify')) {
             if (isset($auth_users[$_POST['fm_usr']]) && isset($_POST['fm_pwd']) && password_verify($_POST['fm_pwd'], $auth_users[$_POST['fm_usr']]) && verifyToken($_POST['token'])) {
+                fm_signin_guard($_POST['fm_usr'], true);
                 session_regenerate_id(true);
                 $_SESSION[FM_SESSION_ID]['logged'] = $_POST['fm_usr'];
                 $_SESSION[FM_SESSION_ID]['pwd_sig'] = fm_pwd_sig($auth_users[$_POST['fm_usr']]);
@@ -785,6 +797,7 @@ if ($use_auth) {
                 // an unknown name skips password_verify(): hash once anyway, so the answer time doesn't tell which names exist
                 if (!isset($auth_users[$_POST['fm_usr']])) password_hash($_POST['fm_pwd'], PASSWORD_DEFAULT);
                 unset($_SESSION[FM_SESSION_ID]['logged']);
+                fm_signin_guard($_POST['fm_usr'], false);
                 fm_errlog('signin', (isset($auth_users[$_POST['fm_usr']]) ? 'Wrong password for user "' : 'Unknown user "') . fm_cut((string) $_POST['fm_usr'], 0, 80) . '"', '', 'warning', 60);
                 fm_set_msg('Wrong username or password.', 'error', false);
                 fm_redirect(FM_SELF_URL);
@@ -1522,7 +1535,9 @@ if (isset($_GET['del'], $_POST['token']) && !FM_READONLY) {
             $path .= '/' . FM_PATH;
         }
         $is_dir = is_dir($path . '/' . $del);
-        if (fm_rdelete($path . '/' . $del)) {
+        if (($del_problem = fm_folder_pinned($path . '/' . $del)) !== '') {
+            fm_set_msg(sprintf('<b>%s</b> can\'t be deleted: %s.', fm_enc($del), fm_enc($del_problem)), 'error');
+        } elseif (fm_rdelete($path . '/' . $del)) {
             fm_set_msg(sprintf('Deleted %s <b>%s</b>.', $is_dir ? 'folder' : 'file', fm_enc($del)));
         } else {
             fm_set_msg(sprintf('<b>%s</b> could not be deleted. Check its permissions.', fm_enc($del)), 'error');
@@ -1724,6 +1739,8 @@ if (isset($_POST['rename_from'], $_POST['rename_to'], $_POST['token']) && !FM_RE
         fm_set_msg('The name is the same, so nothing was changed.', 'alert');
     } elseif ($new !== '' && ($rename_problem = fm_write_problem(FM_PATH . '/' . $new)) !== '') {
         fm_set_msg($rename_problem, 'error');
+    } elseif ($old !== '' && ($rename_problem = fm_folder_pinned($path . '/' . $old)) !== '') {
+        fm_set_msg(sprintf('<b>%s</b> can\'t be renamed: %s.', fm_enc($old), fm_enc($rename_problem)), 'error');
     } elseif (fm_isvalid_filename($new) && $old != '' && $new != '') {
         $renamed = fm_rename($path . '/' . $old, $path . '/' . $new);
         if ($renamed) {
@@ -1988,20 +2005,26 @@ if (isset($_POST['group'], $_POST['delete'], $_POST['token']) && !FM_READONLY) {
     }
 
     $errors = 0;
+    $pinned_names = array();
     $files = $_POST['file'];
     if (is_array($files) && count($files)) {
         $done = 0;
         foreach ($files as $f) {
             $f = str_replace('/', '', fm_clean_path($f));
             if ($f != '' && $f != '.' && $f != '..') {
-                if (fm_rdelete($path . '/' . $f)) {
+                if (($del_problem = fm_folder_pinned($path . '/' . $f)) !== '') {
+                    $pinned_names[] = $f;
+                    $errors++;
+                } elseif (fm_rdelete($path . '/' . $f)) {
                     $done++;
                 } else {
                     $errors++;
                 }
             }
         }
-        if ($errors == 0) {
+        if ($pinned_names) {
+            fm_set_msg(($done ? sprintf('Deleted %d %s. ', $done, $done == 1 ? 'item' : 'items') : '') . sprintf('Not deleted, because they hold the file manager itself or items hidden by the settings: %s.', fm_name_list($pinned_names)) . ($errors > count($pinned_names) ? sprintf(' %d more could not be deleted (check their permissions).', $errors - count($pinned_names)) : ''), 'error');
+        } elseif ($errors == 0) {
             fm_set_msg(sprintf('Deleted %d %s.', $done, $done == 1 ? 'item' : 'items'));
         } else {
             fm_set_msg(sprintf('%d of %d items could not be deleted. Check their permissions.', $errors, $errors + $done), 'error');
@@ -6425,6 +6448,9 @@ function fm_place_item($from, $dest_dir, $dest_rel, $move, $conflict)
     if (is_dir($from) && !is_link($from) && strpos(rtrim($dest_dir, '/') . '/', $from . '/') === 0) {
         return array('status' => 'failed', 'name' => $name, 'why' => 'a folder can\'t go inside itself');
     }
+    if ($move && ($pinned = fm_folder_pinned($from)) !== '') {
+        return array('status' => 'failed', 'name' => $name, 'why' => $pinned);
+    }
     // No file-type check here: a move keeps the name, so it creates no new type (copy and folder moves never checked).
     // "Allowed types when creating or renaming" is enforced where a name is chosen (create, rename, upload).
     $exists = file_exists($dest) || is_link($dest);
@@ -6459,7 +6485,7 @@ function fm_place_item($from, $dest_dir, $dest_rel, $move, $conflict)
         // overwrite a folder = merge: same-named files inside are replaced, others are kept
         $ok = fm_rcopy($from, $dest, false);
         if ($ok && $move) {
-            $ok = fm_rdelete($from);
+            $ok = fm_rdelete_moved($from) !== false;
             if (!$ok) return array('status' => 'failed', 'name' => $name, 'why' => 'it was copied, but the original could not be removed');
         }
         if (!$ok) return array('status' => 'failed', 'name' => $name, 'why' => 'only part of it could be merged (check permissions, or a file and folder share a name inside)');
@@ -7189,14 +7215,10 @@ function fm_get_display_path($file_path)
 }
 
 /**
- * Check file is in exclude list
- * @param string $name The name of the file/folder
- * @param string $path The full path of the file/folder
- * @return bool
+ * Hidden items (Settings > Files): array(rule in lower case, full path?, wildcard?) for each entry
  */
-function fm_is_exclude_items($name, $path)
+function fm_exclude_rules()
 {
-    // returns true when the item may be shown
     static $rules = null;
     if ($rules === null) {
         $items = FM_EXCLUDE_ITEMS;
@@ -7209,6 +7231,19 @@ function fm_is_exclude_items($name, $path)
             $rules[] = array($e[0] === '/' ? rtrim($e, '/') : $e, $e[0] === '/', strpbrk($e, '*?[') !== false);
         }
     }
+    return $rules;
+}
+
+/**
+ * Check file is in exclude list
+ * @param string $name The name of the file/folder
+ * @param string $path The full path of the file/folder
+ * @return bool
+ */
+function fm_is_exclude_items($name, $path)
+{
+    // returns true when the item may be shown
+    $rules = fm_exclude_rules();
     $lname = strtolower($name);
     $lpath = strtolower(rtrim(preg_replace('#/{2,}#', '/', str_replace('\\', '/', $path)), '/'));
     // the app's own files (settings.php and passwords.php hold every password hash): never shown, opened or changed
@@ -7278,6 +7313,98 @@ function fm_walk_keep($p)
     $p = (string) $p;
     if ($p === '' || $p[0] !== '/') $p = rtrim(FM_ROOT_PATH, '/') . (FM_PATH !== '' ? '/' . FM_PATH : '') . '/' . $p;
     return fm_is_exclude_items(basename($p), $p);
+}
+
+/** Does $p exist, comparing each part of the path in any case (hide rules are stored in lower case)? */
+function fm_ci_exists($p)
+{
+    if (file_exists($p) || is_link($p)) return true;
+    $cur = '';
+    foreach (explode('/', trim($p, '/')) as $part) {
+        if ($part === '') continue;
+        $next = $cur . '/' . $part;
+        if (!file_exists($next) && !is_link($next)) {
+            $found = false;
+            foreach ((array) @scandir($cur === '' ? '/' : $cur) as $n) {
+                if (strtolower((string) $n) === strtolower($part)) {
+                    $next = $cur . '/' . $n;
+                    $found = true;
+                    break;
+                }
+            }
+            if (!$found) return false;
+        }
+        $cur = $next;
+    }
+    return true;
+}
+
+/**
+ * May the folder $abs be moved, renamed or deleted as a whole? Not when it holds the file manager itself or its
+ * settings, or an item hidden by its full path (Settings > Files): at a new place that rule would no longer match
+ * and the item would show up, and deleting would remove what nobody can see. Items hidden by their name stay
+ * hidden wherever they go, so they don't count. Returns '' or the reason.
+ */
+function fm_folder_pinned($abs)
+{
+    if (is_link($abs) || !is_dir($abs)) return '';
+    $d = strtolower(rtrim(preg_replace('#/{2,}#', '/', str_replace('\\', '/', (string) $abs)), '/')) . '/';
+    $self = strtolower(str_replace('\\', '/', __FILE__));
+    $sdir = strtolower(str_replace('\\', '/', dirname(isset($GLOBALS['settings_file']) ? $GLOBALS['settings_file'] : __FILE__)));
+    foreach (array($sdir, dirname($self)) as $own) {
+        if (strpos($own . '/', $d) === 0) return 'it holds the file manager itself or its settings';
+    }
+    $hidden = 'it holds items hidden by the settings, which have to stay where they are';
+    $walk = array();
+    foreach (fm_exclude_rules() as $r) {
+        if (!$r[1]) continue;
+        if (!$r[2]) {
+            if (strpos($r[0] . '/', $d) === 0 && fm_ci_exists($r[0])) return $hidden;
+            continue;
+        }
+        // a wildcard (which also matches "/") can only reach inside when its fixed start and the folder overlap
+        $lit = substr($r[0], 0, strcspn($r[0], '*?['));
+        if (strpos($lit, $d) === 0 || strpos($d, $lit) === 0) $walk[] = $r[0];
+    }
+    if ($walk) {
+        $n = 0;
+        try {
+            $it = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($abs, FilesystemIterator::SKIP_DOTS), RecursiveIteratorIterator::SELF_FIRST);
+            foreach ($it as $item) {
+                if (++$n > 20000) return 'it holds too many items to check for hidden ones; move or delete its contents in smaller parts';
+                $lp = strtolower(preg_replace('#/{2,}#', '/', str_replace('\\', '/', $item->getPathname())));
+                foreach ($walk as $pat) {
+                    if (fnmatch($pat, $lp)) return $hidden;
+                }
+            }
+        } catch (Exception $e) {
+            return 'it could not be checked for hidden items (a folder inside can\'t be read)';
+        }
+    }
+    return '';
+}
+
+/**
+ * After a folder was merged into another one by a move: remove what went along. Hidden items were not copied
+ * (fm_rcopy skips them), so they stay, with the folders holding them. true, false, or 'left' when some stayed.
+ */
+function fm_rdelete_moved($path)
+{
+    if (is_link($path) || !is_dir($path)) return fm_rdelete($path);
+    $ok = true;
+    $left = false;
+    foreach (array_diff((array) @scandir($path), array('.', '..')) as $f) {
+        $p = $path . '/' . $f;
+        if (!fm_walk_keep($p)) {
+            $left = true;
+            continue;
+        }
+        $r = fm_rdelete_moved($p);
+        if ($r === false) $ok = false;
+        elseif ($r === 'left') $left = true;
+    }
+    if (!$ok) return false;
+    return $left ? 'left' : @rmdir($path);
 }
 
 /** Total unpacked size of a zip or tar archive, or false when it can't be read */
@@ -9675,22 +9802,158 @@ function fm_env_jobs_html()
     return array('html' => $h, 'alerts' => array_values($alerts));
 }
 
+/** Failed sign-in limit from Settings > Access: array(tries, minutes to wait), or null when it is off */
+function fm_signin_policy()
+{
+    $p = array('strict' => array(3, 30), 'normal' => array(5, 15), 'relaxed' => array(10, 10));
+    $v = isset($GLOBALS['signin_limit']) ? (string) $GLOBALS['signin_limit'] : 'normal';
+    return isset($p[$v]) ? $p[$v] : null;
+}
+
+/** Who is trying: the client address, an IPv6 one by its /64 (one connection usually owns the whole block) */
+function fm_signin_ip_key()
+{
+    $ip = fm_client_ip();
+    $bin = @inet_pton($ip);
+    if ($bin !== false && strlen($bin) === 16) {
+        if (substr($bin, 0, 12) === str_repeat("\0", 10) . "\xff\xff") return 'ip:' . inet_ntop(substr($bin, 12)); // ::ffff:1.2.3.4
+        return 'ip:' . inet_ntop(substr($bin, 0, 8) . str_repeat("\0", 8)) . '/64';
+    }
+    return 'ip:' . $ip;
+}
+
+/**
+ * Failed sign-ins (and setup codes): $outcome null = seconds until this address and user name may try again
+ * (0 = now); false = count a failed try; true = forget them (signed in). Kept in .tfmpp-signin.php next to
+ * settings.php, under a lock so parallel requests count right. Without that file there is no limit (logged).
+ */
+function fm_signin_guard($user, $outcome = null)
+{
+    $pol = fm_signin_policy();
+    if (!$pol) return 0;
+    $win = $pol[1] * 60;
+    $keys = array(fm_signin_ip_key() => $pol[0]);
+    $user = strtolower(trim((string) $user));
+    if ($user !== '') $keys['u:' . fm_cut($user, 0, 80)] = $pol[0] * 4; // many addresses guessing one account
+    $f = dirname(isset($GLOBALS['settings_file']) ? $GLOBALS['settings_file'] : __FILE__) . '/.tfmpp-signin.php';
+    $mask = @umask(0077);
+    $h = is_link($f) ? false : @fopen($f, 'c+');
+    @umask($mask);
+    if (!$h) {
+        fm_errlog('config', 'The failed sign-in limit is not working: ' . $f . ' can\'t be written.', '', 'warning', 3600);
+        return 0;
+    }
+    @flock($h, $outcome === null ? LOCK_SH : LOCK_EX);
+    $raw = (string) stream_get_contents($h);
+    $nl = strpos($raw, "\n");
+    $data = $nl === false ? array() : json_decode(substr($raw, $nl + 1), true);
+    if (!is_array($data)) $data = array();
+    $now = time();
+    $wait = 0;
+    foreach ($keys as $k => $limit) {
+        $e = isset($data[$k]) && is_array($data[$k]) ? $data[$k] + array('n' => 0, 'f' => $now, 'u' => 0) : array('n' => 0, 'f' => $now, 'u' => 0);
+        if ($outcome === true) {
+            unset($data[$k]);
+            continue;
+        }
+        if ($outcome === false && $e['u'] <= $now) {
+            if ($now - $e['f'] > $win) $e = array('n' => 0, 'f' => $now, 'u' => 0);
+            if (++$e['n'] >= $limit) $e = array('n' => 0, 'f' => $now, 'u' => $now + $win);
+            $data[$k] = $e;
+        }
+        if ($e['u'] > $now) $wait = max($wait, $e['u'] - $now);
+    }
+    if ($outcome !== null) {
+        foreach ($data as $k => $e) {
+            if (!is_array($e) || !isset($e['f'], $e['u']) || max($e['f'] + 86400, $e['u']) < $now) unset($data[$k]);
+        }
+        if (count($data) > 5000) $data = array_slice($data, -5000, null, true); // newest entries are last
+        ftruncate($h, 0);
+        rewind($h);
+        fwrite($h, "<?php http_response_code(404); exit; ?>\n" . json_encode($data, JSON_UNESCAPED_SLASHES) . "\n");
+        fflush($h);
+    }
+    @flock($h, LOCK_UN);
+    fclose($h);
+    return $wait;
+}
+
+/** "Try again in 12 minutes." for a wait in seconds */
+function fm_signin_wait_text($s)
+{
+    $m = max(1, (int) ceil($s / 60));
+    return sprintf('Too many failed tries. Try again in %d %s.', $m, $m == 1 ? 'minute' : 'minutes');
+}
+
+/** File holding the first-run setup code: next to settings.php, answering 404 if requested through the web server */
+function fm_setup_code_file()
+{
+    return dirname(isset($GLOBALS['settings_file']) ? $GLOBALS['settings_file'] : __FILE__) . '/.tfmpp-setup-code.php';
+}
+
+/**
+ * The one-time code that proves the person finishing the setup can reach the server's files: read from its
+ * file, created when missing. '' when it can't be written (then settings.php can't be written either).
+ */
+function fm_setup_code($create = true)
+{
+    $f = fm_setup_code_file();
+    if (is_link($f)) return '';
+    for ($try = 0; $try < 2; $try++) {
+        if (is_file($f)) {
+            $lines = @file($f, FILE_IGNORE_NEW_LINES);
+            if (is_array($lines) && isset($lines[1]) && preg_match('/^[A-Z0-9]{4}(-[A-Z0-9]{4}){3}$/', trim($lines[1]))) return trim($lines[1]);
+            @unlink($f); // damaged: make a new one
+        }
+        if (!$create) return '';
+        $abc = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ'; // 32 characters, none that look alike: 16 of them = 80 bits
+        $code = '';
+        for ($i = 0; $i < 16; $i++) $code .= ($i && $i % 4 === 0 ? '-' : '') . $abc[ord(random_bytes(1)) & 31];
+        $mask = @umask(0077);
+        $h = @fopen($f, 'x'); // two first visitors at once: the second one reads the first one's code
+        @umask($mask);
+        if ($h) {
+            $ok = fwrite($h, "<?php http_response_code(404); exit; ?>\n" . $code . "\n") !== false && fflush($h);
+            fclose($h);
+            if ($ok) return $code;
+            @unlink($f);
+            return '';
+        }
+    }
+    return '';
+}
+
 /**
  * First-run setup: shown while sign-in is on and no user exists. Creates the admin account in settings.php,
- * signs it in and never runs again (any saved user ends it). Always exits.
+ * signs it in and never runs again (any saved user ends it). Whoever finishes it must type the one-time code
+ * from .tfmpp-setup-code.php, so a stranger who finds a fresh install first can't take it over. Always exits.
  */
 function fm_first_run_setup()
 {
     $err = '';
     $user = 'admin';
-    if (isset($_POST['fm_setup_user'], $_POST['fm_setup_pwd'], $_POST['fm_setup_pwd2'], $_POST['token'])) {
-        $user = trim((string) $_POST['fm_setup_user']);
-        $pwd = (string) $_POST['fm_setup_pwd'];
+    $code_in = '';
+    $code = fm_setup_code();
+    if ($code === '') {
+        $err = 'The setup can\'t start: the folder of settings.php (next to index.php) can\'t be written. Make it writable by the web server, or add a user to $auth_users at the top of index.php.';
+    } elseif (isset($_POST['fm_setup_user'], $_POST['fm_setup_pwd'], $_POST['fm_setup_pwd2'], $_POST['fm_setup_code'], $_POST['token'])
+        && is_string($_POST['fm_setup_user']) && is_string($_POST['fm_setup_pwd']) && is_string($_POST['fm_setup_pwd2']) && is_string($_POST['fm_setup_code'])) {
+        sleep(1);
+        $user = trim($_POST['fm_setup_user']);
+        $pwd = $_POST['fm_setup_pwd'];
+        $code_in = fm_cut(trim($_POST['fm_setup_code']), 0, 40);
         $saved = fm_settings_read();
+        $wait = fm_signin_guard('');
         if (!verifyToken($_POST['token'])) {
             $err = 'This page had expired. Please try again.';
         } elseif (!empty($saved['users'])) {
             fm_redirect(FM_SELF_URL); // someone finished the setup meanwhile: sign in normally
+        } elseif ($wait > 0) {
+            $err = fm_signin_wait_text($wait);
+        } elseif (!hash_equals(str_replace('-', '', $code), preg_replace('/[^A-Z0-9]/', '', strtoupper($code_in)))) {
+            fm_signin_guard('', false);
+            fm_errlog('signin', 'Wrong setup code on the first-run setup page', '', 'warning', 60);
+            $err = 'That setup code is not right. Copy it from the file named above.';
         } elseif (!preg_match('/^[A-Za-z0-9._@-]{1,64}$/', $user)) {
             $err = 'User names can use letters, digits and . _ @ - (up to 64).';
         } elseif (($problem = fm_password_problem($pwd, '', $user)) !== '') {
@@ -9700,6 +9963,8 @@ function fm_first_run_setup()
         } else {
             $hash = password_hash($pwd, PASSWORD_DEFAULT);
             if (fm_settings_write($saved['settings'], array($user => array('hash' => $hash, 'readonly' => false, 'dir' => '')))) {
+                @unlink(fm_setup_code_file()); // used up: deleting settings.php later makes a new one
+                fm_signin_guard('', true);
                 session_regenerate_id(true);
                 $_SESSION[FM_SESSION_ID]['logged'] = $user;
                 $_SESSION[FM_SESSION_ID]['pwd_sig'] = fm_pwd_sig($hash);
@@ -9722,9 +9987,16 @@ function fm_first_run_setup()
                                         <img class="fm-login-logo" src="<?php echo FM_LOGO ?>" alt="<?php echo fm_enc(APP_TITLE) ?>">
                                         <p><strong>Welcome!</strong> Create the admin account to finish the setup.</p>
                                     </div>
+                                    <?php if ($code !== ''): $code_file = fm_setup_code_file(); ?>
+                                    <div class="mb-3">
+                                        <label for="fm_setup_code" class="pb-2">Setup code</label>
+                                        <input type="text" class="form-control fm-setup-pwd" id="fm_setup_code" name="fm_setup_code" value="<?php echo fm_enc($code_in) ?>" maxlength="40" placeholder="XXXX-XXXX-XXXX-XXXX" autocomplete="off" spellcheck="false" required autofocus>
+                                        <small class="fm-setup-hint">Proves you run this server: it is the second line of <code><?php echo fm_enc(dirname($code_file) === __DIR__ ? basename($code_file) : $code_file) ?></code><?php echo dirname($code_file) === __DIR__ ? ' next to index.php' : '' ?>.</small>
+                                    </div>
+                                    <?php endif; ?>
                                     <div class="mb-3">
                                         <label for="fm_setup_user" class="pb-2"><?php echo lng('Username'); ?></label>
-                                        <input type="text" class="form-control" id="fm_setup_user" name="fm_setup_user" value="<?php echo fm_enc($user) ?>" maxlength="64" required autofocus>
+                                        <input type="text" class="form-control" id="fm_setup_user" name="fm_setup_user" value="<?php echo fm_enc($user) ?>" maxlength="64" required>
                                     </div>
                                     <div class="mb-3">
                                         <label for="fm_setup_pwd" class="pb-2">Password <small class="text-muted">(<?php echo FM_MIN_PASSWORD ?>+ characters)</small></label>
@@ -9739,7 +10011,7 @@ function fm_first_run_setup()
                                     </div>
                                     <?php if ($err !== ''): ?><p class="message error" role="alert"><span><?php echo fm_enc($err) ?></span></p><?php endif; ?>
                                     <input type="hidden" name="token" value="<?php echo htmlentities($_SESSION['token']); ?>" />
-                                    <button type="submit" class="btn btn-success btn-block w-100 mt-3">Create the admin account</button>
+                                    <button type="submit" class="btn btn-success btn-block w-100 mt-3"<?php echo $code === '' ? ' disabled' : '' ?>>Create the admin account</button>
                                     <p class="fm-setup-note">Saved in <code>settings.php</code> next to index.php. Keep the password in a password manager.</p>
                                 </form>
                             </div>
@@ -9758,6 +10030,7 @@ function fm_first_run_setup()
         <style>
             .fm-setup-pwd { font-family: var(--fm-mono, monospace); font-size: 15px; }
             .fm-setup-note { margin: 14px 0 0; color: var(--fm-muted, #646985); font-size: 12.5px; text-align: center; }
+            .fm-setup-hint { display: block; margin-top: 6px; color: var(--fm-muted, #646985); font-size: 12.5px; line-height: 1.4; }
         </style>
 <?php
     fm_show_footer_login();
@@ -9893,6 +10166,7 @@ function fm_settings_schema()
         )),
         'access' => array('Access', 'fa-shield', 'Who can get in and what they can change.', array(
             'use_auth' => array('type' => 'bool', 'label' => 'Require sign-in', 'desc' => 'Ask for a username and password before anything is shown.', 'danger' => 'Off: anyone who can open this page gets full access.'),
+            'signin_limit' => array('type' => 'select', 'label' => 'Failed sign-in limit', 'desc' => 'Too many wrong passwords from one address pause it; four times as many lock that user name.', 'options' => array('strict' => '3 tries, then wait 30 minutes', 'normal' => '5 tries, then wait 15 minutes', 'relaxed' => '10 tries, then wait 10 minutes', 'off' => 'Off: no limit'), 'danger' => 'Off: passwords can be guessed as fast as the server answers.'),
             'global_readonly' => array('type' => 'bool', 'label' => 'Read-only for everyone', 'desc' => 'Browse and download only. Full-access users can still open Settings.'),
             'error_reporting' => array('type' => 'bool', 'cfg' => true, 'label' => 'Show PHP errors', 'desc' => 'Troubleshooting only: errors can reveal server paths.'),
             'server_tools' => array('type' => 'bool', 'label' => 'Server tools', 'desc' => 'The Environment page: system info, services, logs and cron jobs. It runs server commands.', 'danger' => 'Only for servers where every full-access user may see and change the system.'),

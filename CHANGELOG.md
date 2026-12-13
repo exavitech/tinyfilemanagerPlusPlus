@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.0.13 — Sign-in limit, setup code, folders with hidden items
+
+Security
+- Sign-in limit: after 5 wrong passwords from one address, that address waits 15 minutes before it can try again. A user name that gets 20 wrong passwords from any number of addresses is locked for everyone for the same time. Locked tries are refused before the password is checked. IPv6 addresses count by their /64 block. Settings › Access › *Failed sign-in limit* sets this to strict (3 tries / 30 min), normal (default), relaxed (10 / 10 min) or off. Counts are kept in `.tfmpp-signin.php` next to settings.php: owner-only, answers 404 over the web, hidden like the app's other files. Deleting that file lifts every lock.
+- First-run setup now asks for a one-time setup code. It is written to `.tfmpp-setup-code.php` next to index.php (second line), so only someone with access to the server's files can create the admin account. Before, whoever opened a fresh install first, or opened it after settings.php was deleted, became admin. Wrong codes count toward the sign-in limit. The code file is deleted once the account is created.
+- Moving, renaming or deleting a folder is refused when the folder contains the file manager itself, its settings, or an item hidden by a *full path* rule. At a new path those rules no longer match, so the hidden items would have become visible, and a delete would have removed files nobody could see. Items hidden by name stay hidden wherever they go and don't block anything.
+- Moving a folder into a folder with the same name (Overwrite = merge) no longer deletes the hidden items it leaves behind. The copy step skips them, and before this fix the cleanup step deleted them.
+
 ## 1.0.12 — Security: write checks, hidden items, safe saves
 
 Security
