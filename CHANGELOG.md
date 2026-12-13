@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.0.15 — Properties and folder sizes
+
+New
+- **Properties** (ⓘ in every row's actions, and in the selection bar for the ticked items) opens a dialog with everything about an item:
+  - type and MIME type, location, exact size and space on disk;
+  - modified, changed and accessed dates;
+  - permissions (`0644 -rw-r--r--`), owner and group, inode and hard links, the link target, the web address.
+  - Images: width × height and camera details. Text files: lines, encoding, line endings. Zip/tar: entries and unpacked size.
+  - Files: MD5 / SHA-1 / SHA-256 checksums, calculated when you click them.
+- **Size of a whole folder**: Calculate size adds up everything inside the folder and every folder below it. It shows size and space on disk, file and folder counts, the disk's free space, the biggest items inside (click one to see its own properties), the 10 largest files and a breakdown by file type.
+  - Large folders are counted in steps of about 25 s, so no request runs into the web server's time limit. The browser carries on by itself, with live progress, **Stop** and **Continue**. A paused count is kept for an hour and resumes where it stopped.
+  - A finished count is remembered for 30 minutes. Reopening shows it at once, and the folder's list fills its Size column from it.
+  - Items hidden by the settings and the app's own files are never counted. Links are counted as links, not followed. Files with several hard links count once. `/proc`, `/sys`, `/dev` and `/run` are skipped.
+- **Calculate folder sizes** (list footer) fills the Size column for every folder in the open folder. Sorting by Size then works, and the footer total includes the folders.
+- Counts in progress are kept in `.tfmpp-walk-*.php` next to settings.php: owner-only, answers 404 over the web, hidden like the app's other files.
+
 ## 1.0.14 — Security: names with a slash got past the hidden-item check
 
 Security

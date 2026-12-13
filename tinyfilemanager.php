@@ -3,7 +3,7 @@
 $CONFIG = '{"lang":"en","error_reporting":false,"show_hidden":true,"hide_Cols":false,"theme":"light"}';
 
 /**
- * Tiny File Manager++ 1.0.14
+ * Tiny File Manager++ 1.0.15
  * A fork of H3K ~ Tiny File Manager V2.6 by CCP Programmers
  * @github https://github.com/prasathmani/tinyfilemanager (original)
  * @github https://github.com/exavitech/tinyfilemanagerPlusPlus (this fork)
@@ -12,7 +12,7 @@ $CONFIG = '{"lang":"en","error_reporting":false,"show_hidden":true,"hide_Cols":f
  */
 
 // version
-define('VERSION', '1.0.14');
+define('VERSION', '1.0.15');
 
 // Hardened hosts list functions in disable_functions. Since PHP 8 a disabled function doesn't exist, so calling it
 // is a fatal error (an @ doesn't help) and the whole app would stop. These stand-ins return what the real function
@@ -201,6 +201,7 @@ function fm_own_file($path)
     if ($p === $self && !(defined('FM_CAN_CONFIGURE') && FM_CAN_CONFIGURE)) return true;
     if (strpos($p, dirname($self) . '/.' . basename($self) . '.update-') === 0) return true; // a half-written update
     if (strpos(basename($p), '.tfmpp-tmp-') === 0) return true; // a file being saved or an archive being built
+    if (dirname($p) === $sdir && fnmatch('.tfmpp-walk-*.php', basename($p))) return true; // a folder size count kept between steps
     return false;
 }
 
@@ -1055,6 +1056,70 @@ if ((isset($_SESSION[FM_SESSION_ID]['logged'], $auth_users[$_SESSION[FM_SESSION_
         $response = scan(fm_clean_path($dir), (string) $_POST['content']);
         echo json_encode($response);
         exit();
+    }
+
+    // Properties dialog (read-only, so also for read-only accounts): facts, checksums, branch sizes.
+    // "path" is relative to the root folder; a selection sends file[] (names in the open folder). The request guard
+    // above has refused hidden items and links leading out of the user's folder for both.
+    if (isset($_POST['type']) && $_POST['type'] === 'props') {
+        session_write_close(); // a size walk can take a while; don't block the user's other tabs
+        header('Content-Type: application/json; charset=utf-8');
+        $op = isset($_POST['op']) ? (string) $_POST['op'] : 'info';
+        $root = rtrim(FM_ROOT_PATH, '/');
+        $rel = isset($_POST['path']) && is_string($_POST['path']) ? fm_clean_path($_POST['path'] === '.' ? '' : $_POST['path']) : '';
+        $abs = $rel === '' ? FM_ROOT_PATH : $root . '/' . $rel;
+        if ($op === 'info') {
+            echo json_encode(fm_props_info($rel), JSON_INVALID_UTF8_SUBSTITUTE);
+        } elseif ($op === 'hash') {
+            $algo = isset($_POST['algo']) ? (string) $_POST['algo'] : '';
+            if (!in_array($algo, array('md5', 'sha1', 'sha256'), true) || !is_file($abs) || !is_readable($abs) || fm_fn_disabled('hash_file')) {
+                echo json_encode(array('ok' => false, 'message' => 'That checksum can\'t be made for this item.'));
+            } else {
+                @set_time_limit(300);
+                $h = @hash_file($algo, $abs);
+                echo json_encode($h === false ? array('ok' => false, 'message' => 'The file could not be read.') : array('ok' => true, 'algo' => $algo, 'hash' => $h));
+            }
+        } elseif ($op === 'tree' || $op === 'sizes') {
+            // counted in steps of about 25 s (the web server stops waiting at 60 s); the browser asks again while 'more'
+            @set_time_limit(90);
+            $files = isset($_POST['file']) ? (array) $_POST['file'] : array();
+            $fresh = !empty($_POST['fresh']);
+            $target = null;
+            if ($op === 'tree' && $files) {
+                // a selection: the ticked items in the open folder
+                $dir = rtrim(fm_clean_path(FM_PATH) === '' ? FM_ROOT_PATH : $root . '/' . fm_clean_path(FM_PATH), '/');
+                $tops = array();
+                foreach ($files as $f) {
+                    $f = is_string($f) ? str_replace('/', '', fm_clean_path($f)) : '';
+                    if ($f === '' || (!file_exists($dir . '/' . $f) && !is_link($dir . '/' . $f))) continue;
+                    $tops[$f] = $dir . '/' . $f;
+                }
+                ksort($tops, SORT_STRING); // the same selection in another order is the same count
+                if ($tops) $target = array($tops, fm_clean_path(FM_PATH), false);
+            } elseif ($t = fm_walk_target($rel)) {
+                $target = array($t[0], $t[1], true);
+            }
+            if (!$target) {
+                echo json_encode(array('ok' => false, 'message' => 'Nothing to measure: the items no longer exist.'));
+                exit;
+            }
+            $res = fm_walk_job($target[0], $target[1], $target[2], $fresh);
+            if (isset($res['ok']) && $res['ok'] === false) {
+                echo json_encode($res);
+            } elseif ($op === 'sizes') {
+                // folder sizes for the list: folders only, links stay as they are
+                $sizes = array();
+                foreach ($res['parts'] as $p) {
+                    if ($p['kind'] === 'folder') $sizes[$p['name']] = $p['bytes'];
+                }
+                echo json_encode(array('ok' => true, 'sizes' => (object) $sizes, 'partial' => $res['partial'], 'more' => $res['more'], 'seconds' => $res['seconds'], 'items' => $res['items'], 'bytes' => $res['bytes'], 'at' => $res['at'], 'cached' => isset($res['cached']) ? $res['cached'] : null), JSON_INVALID_UTF8_SUBSTITUTE);
+            } else {
+                echo json_encode(array('ok' => true) + $res, JSON_INVALID_UTF8_SUBSTITUTE);
+            }
+        } else {
+            echo json_encode(array('ok' => false, 'message' => 'Unknown request.'));
+        }
+        exit;
     }
 
     // Environment page: slow parts, logs and scheduled-job actions (full-access users only)
@@ -6061,6 +6126,9 @@ $all_files_size = 0;
             <?php
             }
             $ii = 3399;
+            // folder sizes from a count of this folder in the last 30 minutes (or a paused one), shown right away
+            $fm_dir_sizes = $folders ? fm_walk_sizes(FM_PATH) : null;
+            $fm_sizes_total = 0;
             foreach ($folders as $f) {
                 $is_link = is_link($path . '/' . $f);
                 $img = 'fa fa-folder';
@@ -6089,7 +6157,7 @@ $all_files_size = 0;
                     }
                 }
             ?>
-                <tr>
+                <tr data-folder="<?php echo fm_enc($f) ?>">
                     <?php if (!FM_READONLY): ?>
                         <td class="custom-checkbox-td">
                             <div class="custom-control custom-checkbox">
@@ -6104,7 +6172,11 @@ $all_files_size = 0;
                             <?php echo ($is_link ? '<span class="fm-link-target">&rarr; ' . fm_link_label($path . '/' . $f) . '</span>' : '') ?>
                         </div>
                     </td>
+                    <?php if ($fm_dir_sizes && isset($fm_dir_sizes['sizes'][$f])): $fm_fs = $fm_dir_sizes['sizes'][$f]; $fm_sizes_total += $fm_fs; ?>
+                    <td class="fm-col-size" data-order="a-<?php echo str_pad(sprintf('%.0f', $fm_fs), 18, "0", STR_PAD_LEFT); ?>"><span class="fm-size-folder" title="<?php echo fm_enc(number_format((float) $fm_fs, 0, '.', ',') . ' bytes, everything inside') ?>"><?php echo ($fm_dir_sizes['more'] ? '&ge; ' : '') . fm_get_filesize($fm_fs) ?></span></td>
+                    <?php else: ?>
                     <td class="fm-col-size" data-order="a-<?php echo str_pad($filesize_raw, 18, "0", STR_PAD_LEFT); ?>"><span class="fm-size-none" title="<?php echo lng('Folder') ?>">&mdash;</span></td>
+                    <?php endif; ?>
                     <td class="fm-col-date" data-order="a-<?php echo $date_sorting; ?>"><?php echo $modif ?></td>
                     <?php if (!FM_IS_WIN && !$hide_Cols): ?>
                         <td>
@@ -6122,6 +6194,7 @@ $all_files_size = 0;
                         <?php if ($public_url = fm_public_url($path . '/' . $f, true)): ?>
                             <a title="<?php echo lng('DirectLink') ?>: <?php echo fm_enc($public_url) ?>" href="<?php echo fm_enc($public_url) ?>" target="_blank" rel="noopener"><i class="fa fa-link" aria-hidden="true"></i></a>
                         <?php endif; ?>
+                        <a class="fm-props-link" title="Properties" href="#" data-props="<?php echo fm_enc($f) ?>" onclick="return fm_props_row(this)"><i class="fa fa-info-circle" aria-hidden="true"></i></a>
                     </td>
                 </tr>
             <?php
@@ -6198,6 +6271,7 @@ $all_files_size = 0;
                             <a title="<?php echo lng('DirectLink') ?>: <?php echo fm_enc($public_url) ?>" href="<?php echo fm_enc($public_url) ?>" target="_blank" rel="noopener"><i class="fa fa-link"></i></a>
                         <?php endif; ?>
                         <a title="<?php echo lng('Download') ?>" href="?p=<?php echo urlencode(FM_PATH) ?>&amp;dl=<?php echo urlencode($f) ?>" onclick="confirmDialog(event, 1211, '<?php echo lng('Download'); ?>','<?php echo urlencode($f); ?>', this.href, 'download', '<?php echo fm_enc($filesize) ?>');"><i class="fa fa-download"></i></a>
+                        <a class="fm-props-link" title="Properties" href="#" data-props="<?php echo fm_enc($f) ?>" onclick="return fm_props_row(this)"><i class="fa fa-info-circle" aria-hidden="true"></i></a>
                     </td>
                 </tr>
             <?php
@@ -6226,7 +6300,12 @@ $all_files_size = 0;
                             <div class="fm-summary">
                                 <span><i class="fa fa-folder-o" aria-hidden="true"></i><?php echo lng('Folder') ?> <strong><?php echo $num_folders ?></strong></span>
                                 <span><i class="fa fa-file-o" aria-hidden="true"></i><?php echo lng('File') ?> <strong><?php echo $num_files ?></strong></span>
-                                <span><i class="fa fa-hdd-o" aria-hidden="true"></i><?php echo lng('FullSize') ?> <strong><?php echo fm_get_filesize($all_files_size) ?></strong></span>
+                                <span><i class="fa fa-hdd-o" aria-hidden="true"></i><?php echo lng('FullSize') ?> <strong id="js-files-size" data-bytes="<?php echo fm_enc((string) $all_files_size) ?>" title="<?php echo !empty($fm_dir_sizes['sizes']) ? 'Files here plus everything inside the folders' : 'Files in this folder; folders count once their sizes are calculated' ?>"><?php echo (!empty($fm_dir_sizes['sizes']) && $fm_dir_sizes['more'] ? '&ge; ' : '') . fm_get_filesize($all_files_size + (empty($fm_sizes_total) ? 0 : $fm_sizes_total)) ?></strong></span>
+                                <?php if ($num_folders > 0): ?>
+                                    <?php if (empty($fm_dir_sizes)): ?><button type="button" class="fm-summary-btn" data-fresh="0" onclick="fm_folder_sizes(this)" title="Add up everything inside each folder"><i class="fa fa-calculator" aria-hidden="true"></i> Calculate folder sizes</button>
+                                    <?php elseif ($fm_dir_sizes['more']): ?><button type="button" class="fm-summary-btn" data-fresh="0" onclick="fm_folder_sizes(this)" title="A count of this folder was paused; it carries on from there"><i class="fa fa-play" aria-hidden="true"></i> Continue folder sizes</button>
+                                    <?php else: ?><button type="button" class="fm-summary-btn" data-fresh="1" onclick="fm_folder_sizes(this)" title="Folder sizes counted <?php echo fm_enc(fm_ago(time() - (int) $fm_dir_sizes['age'])) ?>; click to count again"><i class="fa fa-refresh" aria-hidden="true"></i> Recalculate folder sizes</button><?php endif; ?>
+                                <?php endif; ?>
                             </div>
                         </td>
                     </tr>
@@ -7342,6 +7421,570 @@ function fm_write_problem($rel, $types = '')
         return 'Files of this type are not allowed here.';
     }
     return '';
+}
+
+/** "drwxr-xr-x" for a mode from stat() (with setuid/setgid/sticky) */
+function fm_perms_rwx($mode)
+{
+    $t = $mode & 0170000;
+    $c = $t === 0040000 ? 'd' : ($t === 0120000 ? 'l' : ($t === 0010000 ? 'p' : ($t === 0140000 ? 's' : ($t === 0060000 ? 'b' : ($t === 0020000 ? 'c' : '-')))));
+    $s = '';
+    foreach (array(array(0400, 0200, 0100, 04000, 's'), array(040, 020, 010, 02000, 's'), array(04, 02, 01, 01000, 't')) as $p) {
+        $x = ($mode & $p[2]) ? 'x' : '-';
+        if ($mode & $p[3]) $x = $x === 'x' ? $p[4] : strtoupper($p[4]);
+        $s .= (($mode & $p[0]) ? 'r' : '-') . (($mode & $p[1]) ? 'w' : '-') . $x;
+    }
+    return $c . $s;
+}
+
+/** "1.2 MB (1,234,567 bytes)" */
+function fm_size_exact($b)
+{
+    $b = (float) $b;
+    return fm_get_filesize($b) . ($b >= 1024 ? ' (' . number_format($b, 0, '.', ',') . ' bytes)' : '');
+}
+
+/** Name of a user or group id, or '' (posix may be missing or disabled) */
+function fm_id_name($id, $group = false)
+{
+    $fn = $group ? 'posix_getgrgid' : 'posix_getpwuid';
+    if (!function_exists($fn) || fm_fn_disabled($fn)) return '';
+    $info = @$fn($id);
+    return is_array($info) && isset($info['name']) ? (string) $info['name'] : '';
+}
+
+/** Lines, encoding and line endings of a text file (read whole, so only for files up to 10 MB) */
+function fm_text_facts($abs)
+{
+    $raw = @file_get_contents($abs);
+    if (!is_string($raw)) return null;
+    $crlf = substr_count($raw, "\r\n");
+    $lf = substr_count($raw, "\n") - $crlf;
+    $cr = substr_count($raw, "\r") - $crlf;
+    $nl = ($crlf > $lf && $crlf >= $cr) ? 'CRLF (Windows)' : (($cr > $lf && $cr > $crlf) ? 'CR (classic Mac)' : 'LF (Unix)');
+    if ($crlf + $lf + $cr === 0) $nl = 'None (one line)';
+    elseif (($crlf > 0) + ($lf > 0) + ($cr > 0) > 1) $nl .= ', mixed';
+    $lines = $raw === '' ? 0 : $crlf + $lf + $cr + (preg_match('/[\r\n]$/', $raw) ? 0 : 1);
+    $enc = fm_detect_text_encoding($raw);
+    $label = $enc['encoding'] . ($enc['assumed'] ? ' (guessed)' : '');
+    if ($enc['encoding'] === 'UTF-8' && strncmp($raw, "\xEF\xBB\xBF", 3) === 0) $label .= ' with BOM';
+    return array('lines' => $lines, 'encoding' => $label, 'newline' => $nl);
+}
+
+/**
+ * Properties dialog: everything about one item. $rel is relative to the root folder (the request guard has already
+ * refused hidden items and, for non-administrators, links leading outside the root). Returns an array for JSON.
+ */
+function fm_props_info($rel)
+{
+    $rel = fm_clean_path($rel);
+    $abs = rtrim(FM_ROOT_PATH, '/') . '/' . $rel;
+    if ($rel === '') $abs = FM_ROOT_PATH;
+    $ls = @lstat($abs);
+    if ($ls === false) return array('ok' => false, 'message' => 'That item no longer exists.');
+    $is_link = ($ls['mode'] & 0170000) === 0120000;
+    $st = $is_link ? @stat($abs) : $ls; // a link is described by what it points to; the link itself gets its own rows
+    $is_dir = $st !== false && ($st['mode'] & 0170000) === 0040000;
+    $name = $rel === '' ? basename(rtrim(FM_ROOT_PATH, '/')) : basename($rel);
+    if ($name === '') $name = '/';
+    $where = FM_CAN_CONFIGURE ? rtrim(preg_replace('#/{2,}#', '/', $abs), '/') : '/' . $rel;
+    if ($where === '') $where = '/';
+    $date = function ($t) {
+        return date(FM_DATETIME_FORMAT, $t) . ' · ' . fm_ago($t);
+    };
+    $groups = array();
+
+    // General
+    $g = array();
+    $mime = $is_dir ? 'inode/directory' : (($st !== false) ? (string) fm_get_mime_type($abs) : '');
+    $ext = strtolower(pathinfo($name, PATHINFO_EXTENSION));
+    $g[] = array('Type', $is_dir ? ($is_link ? 'Folder (link)' : 'Folder') : (($is_link ? 'Link to a file · ' : '') . ($ext !== '' ? strtoupper($ext) . ' file' : 'File') . ($mime !== '' && $mime !== '--' ? ' · ' . trim($mime) : '')));
+    $g[] = array('Location', $where, 'mono');
+    if ($is_link) {
+        $target = (string) @readlink($abs);
+        $g[] = array('Link target', $st === false ? $target . ' (missing)' : (FM_CAN_CONFIGURE ? $target : html_entity_decode(strip_tags(fm_link_label($abs)), ENT_QUOTES, 'UTF-8')), 'mono');
+    }
+    if (FM_CAN_CONFIGURE && $st !== false) {
+        $real = realpath($abs);
+        if ($real !== false && $real !== rtrim(preg_replace('#/{2,}#', '/', $abs), '/')) $g[] = array('Real path', $real, 'mono');
+    }
+    if ($st !== false && !$is_dir) {
+        $g[] = array('Size', fm_size_exact(fm_get_size($abs)));
+        $g[] = array('On disk', fm_size_exact($st['blocks'] * 512));
+    }
+    if ($is_dir) {
+        $nf = $nd = 0;
+        $h = @opendir($abs);
+        if ($h) {
+            $base = rtrim($abs, '/');
+            while (($n = readdir($h)) !== false) {
+                if ($n === '.' || $n === '..' || !fm_is_exclude_items($n, $base . '/' . $n)) continue;
+                if (is_dir($base . '/' . $n)) $nd++;
+                else $nf++;
+            }
+            closedir($h);
+            $g[] = array('Contains', $nd . ' ' . ($nd === 1 ? 'folder' : 'folders') . ', ' . $nf . ' ' . ($nf === 1 ? 'file' : 'files') . ' (this level only)');
+        } else {
+            $g[] = array('Contains', 'Can\'t be read');
+        }
+    }
+    $groups[] = array('General', 'fa-info-circle', $g);
+
+    // Dates
+    if ($st !== false) {
+        $groups[] = array('Dates', 'fa-clock-o', array(
+            array('Modified', $date($st['mtime'])),
+            array('Changed', $date($st['ctime']), '', 'Last change to the contents, name, permissions or owner'),
+            array('Accessed', $date($st['atime']), '', 'Many servers update this only now and then (relatime)'),
+        ));
+    }
+
+    // Access
+    $a = array();
+    $use = $st !== false ? $st : $ls;
+    $a[] = array('Permissions', substr(sprintf('%o', $use['mode']), -4) . '  ' . fm_perms_rwx($use['mode']), 'mono');
+    $on = fm_id_name($use['uid']);
+    $gn = fm_id_name($use['gid'], true);
+    $a[] = array('Owner', ($on !== '' ? $on . ' ' : '') . '(uid ' . $use['uid'] . ')');
+    $a[] = array('Group', ($gn !== '' ? $gn . ' ' : '') . '(gid ' . $use['gid'] . ')');
+    $r = @is_readable($abs);
+    $w = @is_writable($abs);
+    $a[] = array('File manager can', $r && $w ? 'Read and write' : ($r ? 'Read only' : ($w ? 'Write only' : 'Neither read nor write')));
+    $a[] = array('Inode', $use['ino'] . ' · ' . $use['nlink'] . ' ' . ($use['nlink'] == 1 ? 'link' : 'links'), '', $is_dir ? 'A folder has 2 links plus one for each subfolder' : ($use['nlink'] > 1 ? 'This file has other names (hard links) elsewhere on this disk' : ''));
+    if ($url = fm_public_url($abs, $is_dir)) $a[] = array('Web address', $url, 'url');
+    $groups[] = array('Access', 'fa-lock', $a);
+
+    // Type-specific
+    if ($st !== false && !$is_dir && @is_readable($abs)) {
+        $x = array();
+        $title = '';
+        $icon = '';
+        $size = (float) $st['size'];
+        if (in_array($ext, fm_get_image_exts(), true) && $ext !== 'svg' && function_exists('getimagesize') && !fm_fn_disabled('getimagesize')) {
+            $title = 'Image';
+            $icon = 'fa-picture-o';
+            $im = @getimagesize($abs);
+            if ($im) $x[] = array('Dimensions', $im[0] . ' × ' . $im[1] . ' px' . (isset($im['bits']) ? ' · ' . $im['bits'] . '-bit' : ''));
+            if (in_array($ext, array('jpg', 'jpeg', 'tif', 'tiff', 'webp'), true) && function_exists('exif_read_data') && !fm_fn_disabled('exif_read_data')) {
+                $ex = @exif_read_data($abs);
+                if (is_array($ex)) {
+                    $cam = trim((isset($ex['Make']) ? $ex['Make'] : '') . ' ' . (isset($ex['Model']) ? $ex['Model'] : ''));
+                    if ($cam !== '') $x[] = array('Camera', $cam);
+                    if (!empty($ex['DateTimeOriginal'])) $x[] = array('Taken', (string) $ex['DateTimeOriginal']);
+                    $shot = array();
+                    if (!empty($ex['FNumber'])) $shot[] = 'f/' . round(fm_exif_num($ex['FNumber']), 1);
+                    if (!empty($ex['ExposureTime'])) $shot[] = $ex['ExposureTime'] . ' s';
+                    if (!empty($ex['ISOSpeedRatings'])) $shot[] = 'ISO ' . (is_array($ex['ISOSpeedRatings']) ? $ex['ISOSpeedRatings'][0] : $ex['ISOSpeedRatings']);
+                    if (!empty($ex['FocalLength'])) $shot[] = round(fm_exif_num($ex['FocalLength'])) . ' mm';
+                    if ($shot) $x[] = array('Exposure', implode(' · ', $shot));
+                    if (!empty($ex['GPSLatitude'])) $x[] = array('Location data', 'Yes: this photo holds GPS coordinates');
+                }
+            }
+            if (!$x) $x[] = array('Dimensions', 'Unknown (the image could not be read)');
+        } elseif (in_array($ext, array('zip', 'tar'), true) && $size <= 2147483648) {
+            $title = 'Archive';
+            $icon = 'fa-file-archive-o';
+            $list = fm_get_zip_info($abs, $ext);
+            if (is_array($list)) {
+                $nf = $nd = 0;
+                $un = $co = 0;
+                foreach ($list as $e) {
+                    if ($e['folder']) $nd++;
+                    else $nf++;
+                    $un += $e['filesize'];
+                    $co += $e['compressed_size'];
+                }
+                $x[] = array('Entries', $nf . ' ' . ($nf === 1 ? 'file' : 'files') . ($nd ? ', ' . $nd . ' ' . ($nd === 1 ? 'folder' : 'folders') : ''));
+                $x[] = array('Unpacked size', fm_size_exact($un));
+                if ($ext === 'zip' && $un > 0) $x[] = array('Compression', round($co / $un * 100) . '% of the unpacked size');
+            } else {
+                $x[] = array('Entries', 'The archive could not be read');
+            }
+        } elseif ((fm_ext_match($ext, fm_get_text_exts()) || strpos($mime, 'text/') === 0 || in_array($mime, fm_get_text_mimes(), true)) && $size <= 10485760) {
+            $title = 'Text';
+            $icon = 'fa-file-text-o';
+            $t = fm_text_facts($abs);
+            if ($t) {
+                $x[] = array('Lines', number_format($t['lines'], 0, '.', ','));
+                $x[] = array('Encoding', $t['encoding']);
+                $x[] = array('Line endings', $t['newline']);
+            }
+        }
+        if ($x) $groups[] = array($title, $icon, $x);
+    }
+
+    $out = array(
+        'ok' => true,
+        'kind' => $is_dir ? 'folder' : 'file',
+        'name' => $name,
+        'rel' => $rel,
+        'parent' => (string) fm_get_parent_path($rel),
+        'badge' => $is_dir ? fm_get_folder_badge($is_link, 'lg') : fm_get_file_badge($name, 'lg'),
+        'groups' => $groups,
+        'hash' => !$is_dir && $st !== false && @is_readable($abs) && function_exists('hash_file') && !fm_fn_disabled('hash_file'),
+    );
+    // a count of this folder from the last 30 minutes (or one paused within the hour) shows at once
+    if ($is_dir && ($t = fm_walk_target($rel))) {
+        $prev = fm_walk_job($t[0], $t[1], true, false, 0, true);
+        if ($prev) $out['tree'] = $prev;
+    }
+    return $out;
+}
+
+/** An EXIF rational ("28/10") as a number */
+function fm_exif_num($v)
+{
+    if (is_string($v) && strpos($v, '/') !== false) {
+        list($a, $b) = explode('/', $v, 2);
+        return (float) $b ? (float) $a / (float) $b : 0;
+    }
+    return (float) $v;
+}
+
+/** "3 minutes ago" / "in 2 days" */
+function fm_ago($t)
+{
+    $d = time() - (int) $t;
+    $future = $d < 0;
+    $d = abs($d);
+    foreach (array(array(31536000, 'year'), array(2592000, 'month'), array(604800, 'week'), array(86400, 'day'), array(3600, 'hour'), array(60, 'minute')) as $u) {
+        if ($d >= $u[0]) {
+            $n = (int) floor($d / $u[0]);
+            $s = $n . ' ' . $u[1] . ($n === 1 ? '' : 's');
+            return $future ? 'in ' . $s : $s . ' ago';
+        }
+    }
+    return $future ? 'in a moment' : 'just now';
+}
+
+/**
+ * Size of a whole branch, counted in steps that can be resumed. A walk covers the items in $tops (name => absolute
+ * path, all in one folder whose root-relative path is $base_rel): every folder below them, without following links
+ * (a link counts as itself, except a top item that is a link to a folder, which is walked), skipping items hidden
+ * by the settings, the app's own files and the kernel's virtual filesystems. A file with several hard links counts
+ * once. With $split, each item directly inside the single top folder gets its own total (Biggest items inside,
+ * folder sizes in the list); otherwise each top item does.
+ *
+ * fm_walk_new() makes the state, fm_walk_run() works on it until a deadline (it can stop inside a folder and
+ * carry on there), fm_walk_result() turns it into the answer. fm_walk_job() keeps the state between requests.
+ */
+function fm_walk_new($tops, $base_rel, $split)
+{
+    $w = array(
+        'r' => array('files' => 0, 'folders' => 0, 'links' => 0, 'bytes' => 0, 'disk' => 0, 'unreadable' => 0, 'hidden' => 0, 'skipped' => 0),
+        'ext' => array(), 'big' => array(), 'seen' => array(), 'buckets' => array(), 'stack' => array(),
+        'n' => 0, 'secs' => 0.0, 'steps' => 0, 'started' => time(), 'at' => '',
+    );
+    foreach ($tops as $name => $abs) {
+        $rel = ltrim($base_rel . '/' . $name, '/');
+        if ($split) {
+            // the top folder itself: its own blocks, then each item inside on its own line
+            fm_walk_visit($w, $abs, $name, '', $rel, true);
+            $top = array_pop($w['stack']);
+            if (!$top) continue;
+            $h = @opendir($top[0]);
+            if (!$h) {
+                $w['r']['unreadable']++;
+                continue;
+            }
+            $dir = rtrim($top[0], '/');
+            while (($c = readdir($h)) !== false) {
+                if ($c === '.' || $c === '..') continue;
+                if (!fm_is_exclude_items($c, $dir . '/' . $c)) {
+                    $w['r']['hidden']++;
+                    continue;
+                }
+                $p = $dir . '/' . $c;
+                $bucket = is_link($p) ? 'l:' . $c : (is_dir($p) ? 'd:' . $c : 'f:');
+                fm_walk_visit($w, $p, $c, $bucket, ltrim($rel . '/' . $c, '/'), false);
+            }
+            closedir($h);
+        } else {
+            $isdir = is_dir($abs);
+            fm_walk_visit($w, $abs, $name, ($isdir ? 'd:' : 'f:') . $name, $rel, true);
+            if ($isdir && isset($w['buckets']['d:' . $name])) {
+                $w['r']['folders']++;
+                $w['buckets']['d:' . $name]['folders']++;
+            }
+        }
+    }
+    return $w;
+}
+
+/** One item of a walk: count it, and queue it when it is a folder */
+function fm_walk_visit(&$w, $abs, $name, $bucket, $rel, $top)
+{
+    static $skip = array('/proc' => 1, '/sys' => 1, '/dev' => 1, '/run' => 1);
+    $ls = @lstat($abs);
+    if ($ls === false) {
+        $w['r']['unreadable']++;
+        return;
+    }
+    $type = $ls['mode'] & 0170000;
+    if ($top && $type === 0120000 && @is_dir($abs)) {
+        $real = realpath($abs);
+        if ($real !== false && ($l2 = @lstat($real)) !== false) {
+            $ls = $l2;
+            $abs = $real;
+            $type = 0040000;
+        }
+    }
+    if (!isset($w['buckets'][$bucket])) $w['buckets'][$bucket] = array(0, 0, 0, 0); // bytes, disk, files, folders
+    $b = &$w['buckets'][$bucket];
+    $r = &$w['r'];
+    $disk = isset($ls['blocks']) && $ls['blocks'] >= 0 ? $ls['blocks'] * 512 : $ls['size'];
+    if ($type === 0040000) {
+        if (isset($skip[preg_replace('#/{2,}#', '/', $abs)])) {
+            $r['skipped']++;
+            return;
+        }
+        if (!$top) {
+            $r['folders']++;
+            $b[3]++;
+        }
+        $r['disk'] += $disk;
+        $b[1] += $disk;
+        $w['stack'][] = array($abs, $bucket, $rel, 0);
+        return;
+    }
+    if ($type === 0120000) {
+        $r['links']++;
+        $r['disk'] += $disk;
+        $b[1] += $disk;
+        return;
+    }
+    if ($ls['nlink'] > 1) {
+        $key = $ls['dev'] . ':' . $ls['ino'];
+        if (isset($w['seen'][$key])) return;
+        $w['seen'][$key] = 1;
+    }
+    $size = $ls['size'] < 0 ? (float) sprintf('%u', $ls['size']) : $ls['size'];
+    $r['files']++;
+    $r['bytes'] += $size;
+    $r['disk'] += $disk;
+    $b[0] += $size;
+    $b[1] += $disk;
+    $b[2]++;
+    $e = strtolower(pathinfo($name, PATHINFO_EXTENSION));
+    if (strlen($e) > 10) $e = '';
+    if (!isset($w['ext'][$e])) $w['ext'][$e] = array(0, 0);
+    $w['ext'][$e][0] += $size;
+    $w['ext'][$e][1]++;
+    // the 10 largest files, smallest first
+    $big = &$w['big'];
+    if (count($big) < 10 || $size > $big[0][0]) {
+        $big[] = array($size, $rel);
+        usort($big, function ($a, $b) {
+            return $a[0] <=> $b[0];
+        });
+        if (count($big) > 10) array_shift($big);
+    }
+}
+
+/** Work on a walk until $deadline (microtime). true when the walk is complete */
+function fm_walk_run(&$w, $deadline)
+{
+    $t0 = microtime(true);
+    $w['steps']++;
+    $done = true;
+    while ($w['stack']) {
+        list($dir, $bucket, $rel, $from) = array_pop($w['stack']);
+        $h = @opendir($dir);
+        if (!$h) {
+            $w['r']['unreadable']++;
+            continue;
+        }
+        $base = rtrim($dir, '/');
+        $i = 0;
+        $stop = false;
+        while (($c = readdir($h)) !== false) {
+            if ($c === '.' || $c === '..') continue;
+            // carrying on inside a folder: skip what the last step already counted (same order while unchanged)
+            if ($i++ < $from) continue;
+            if (++$w['n'] % 256 === 0 && microtime(true) > $deadline) {
+                $stop = true;
+                break;
+            }
+            if (!fm_is_exclude_items($c, $base . '/' . $c)) {
+                $w['r']['hidden']++;
+                continue;
+            }
+            fm_walk_visit($w, $base . '/' . $c, $c, $bucket, $rel . '/' . $c, false);
+        }
+        closedir($h);
+        if ($stop) {
+            // the rest of this folder comes first next time (the entry in hand included)
+            $w['n']--;
+            $w['stack'][] = array($dir, $bucket, $rel, $i - 1);
+            $w['at'] = $dir;
+            $done = false;
+            break;
+        }
+    }
+    $w['secs'] += microtime(true) - $t0;
+    if ($done) $w['at'] = '';
+    return $done;
+}
+
+/** The answer for the browser: totals, types, largest files, items inside, disk space */
+function fm_walk_result($w, $first_abs)
+{
+    $r = $w['r'];
+    $ext = $w['ext'];
+    uasort($ext, function ($a, $b) {
+        return $b[0] <=> $a[0];
+    });
+    $types = array();
+    $other = array(0, 0);
+    foreach ($ext as $e => $v) {
+        if (count($types) < 12) $types[] = array('ext' => (string) $e, 'bytes' => $v[0], 'count' => $v[1]);
+        else {
+            $other[0] += $v[0];
+            $other[1] += $v[1];
+        }
+    }
+    if ($other[1]) $types[] = array('ext' => '*', 'bytes' => $other[0], 'count' => $other[1]);
+    $largest = array();
+    foreach (array_reverse($w['big']) as $v) $largest[] = array('bytes' => $v[0], 'path' => $v[1]);
+    $parts = array();
+    foreach ($w['buckets'] as $k => $v) {
+        if ($k === '') continue;
+        $kind = substr($k, 0, 1);
+        $parts[] = array('name' => (string) substr($k, 2), 'kind' => $kind === 'd' ? 'folder' : ($kind === 'l' ? 'link' : ($k === 'f:' ? 'files' : 'file')), 'bytes' => $v[0], 'disk' => $v[1], 'files' => $v[2], 'folders' => $v[3]);
+    }
+    usort($parts, function ($a, $b) {
+        return $b['bytes'] <=> $a['bytes'];
+    });
+    $r['types'] = $types;
+    $r['largest'] = $largest;
+    $r['parts'] = $parts;
+    $r['seconds'] = round($w['secs'], 1);
+    $r['steps'] = $w['steps'];
+    $r['items'] = $w['n'];
+    $r['partial'] = $w['stack'] ? 'time' : '';
+    $root = rtrim(FM_ROOT_PATH, '/');
+    $r['at'] = $w['at'] !== '' ? (FM_CAN_CONFIGURE ? preg_replace('#/{2,}#', '/', $w['at']) : '/' . ltrim(substr($w['at'], strlen($root)), '/')) : '';
+    if (!FM_CAN_CONFIGURE) $r['hidden'] = 0; // only administrators learn that hidden items exist
+    if ($first_abs !== false && !fm_fn_disabled('disk_free_space') && !fm_fn_disabled('disk_total_space')) {
+        $free = @disk_free_space($first_abs);
+        $total = @disk_total_space($first_abs);
+        if ($free !== false && $total) $r['disk_space'] = array('free' => $free, 'total' => $total);
+    }
+    return $r;
+}
+
+/**
+ * The file that keeps one walk between requests (".tfmpp-walk-<key>.php" next to settings.php, owner-only, a 404
+ * first line so it can't be downloaded, hidden like the app's other files). The key covers everything the answer
+ * depends on: root folder, role, the items, the hide rules. So two tabs measuring the same folder share the walk,
+ * and a finished walk answers again at once for 30 minutes. Paused walks are dropped after an hour.
+ */
+function fm_walk_file($tops, $base_rel, $split)
+{
+    $sdir = dirname(isset($GLOBALS['settings_file']) ? $GLOBALS['settings_file'] : __FILE__);
+    $key = hash('sha256', json_encode(array(FM_ROOT_PATH, FM_CAN_CONFIGURE, $tops, (string) $base_rel, (bool) $split, fm_exclude_rules())));
+    return $sdir . '/.tfmpp-walk-' . substr($key, 0, 32) . '.php';
+}
+
+/** Read a walk file: array('done' => bool, 't' => finished/updated, 'w' => state) or null */
+function fm_walk_read($h)
+{
+    rewind($h);
+    $raw = (string) stream_get_contents($h);
+    $nl = strpos($raw, "\n");
+    $d = $nl === false ? null : json_decode(substr($raw, $nl + 1), true);
+    return is_array($d) && isset($d['w']['r'], $d['t']) ? $d : null;
+}
+
+/**
+ * Count a branch, carrying on from the last step: runs for up to $secs and answers with the result so far.
+ * 'more' => true while there is more to count; 'cached' => seconds since a finished count when it was reused.
+ * $fresh starts over. $peek only looks (no counting): null when nothing is stored.
+ */
+function fm_walk_job($tops, $base_rel, $split, $fresh = false, $secs = 25, $peek = false)
+{
+    $file = fm_walk_file($tops, $base_rel, $split);
+    $sdir = dirname($file);
+    $first = reset($tops);
+    if ($peek) {
+        if (!is_file($file) || is_link($file)) return null;
+        $h = @fopen($file, 'r');
+        if (!$h) return null;
+        @flock($h, LOCK_SH | LOCK_NB);
+        $d = fm_walk_read($h);
+        fclose($h);
+        if (!$d || time() - $d['t'] > ($d['done'] ? 1800 : 3600)) return null;
+        return fm_walk_result($d['w'], $first) + array('more' => !$d['done'], 'cached' => time() - $d['t']);
+    }
+    // old walks: finished ones after 30 minutes, paused ones after an hour
+    foreach ((array) @glob($sdir . '/.tfmpp-walk-*.php') as $old) {
+        if ($old !== $file && is_file($old) && !is_link($old) && @filemtime($old) < time() - 3600) @unlink($old);
+    }
+    $mask = @umask(0077);
+    $h = is_link($file) ? false : @fopen($file, 'c+');
+    @umask($mask);
+    $deadline = microtime(true) + $secs;
+    if (!$h) {
+        // nothing can be kept: one step, as far as it gets
+        $w = fm_walk_new($tops, $base_rel, $split);
+        fm_walk_run($w, $deadline);
+        return fm_walk_result($w, $first) + array('more' => false);
+    }
+    if (!@flock($h, LOCK_EX | LOCK_NB)) {
+        // another request (another tab) is counting this right now: show its last saved state
+        @flock($h, LOCK_SH);
+        $d = fm_walk_read($h);
+        fclose($h);
+        if (!$d) return array('ok' => false, 'message' => 'This folder is being counted in another window. Try again in a moment.');
+        return fm_walk_result($d['w'], $first) + array('more' => !$d['done'], 'busy' => true);
+    }
+    $d = $fresh ? null : fm_walk_read($h);
+    if ($d && time() - $d['t'] > ($d['done'] ? 1800 : 3600)) $d = null;
+    if ($d && $d['done']) {
+        @flock($h, LOCK_UN);
+        fclose($h);
+        return fm_walk_result($d['w'], $first) + array('more' => false, 'cached' => time() - $d['t']);
+    }
+    $w = $d ? $d['w'] : fm_walk_new($tops, $base_rel, $split);
+    $done = fm_walk_run($w, $deadline);
+    $json = json_encode(array('done' => $done, 't' => time(), 'w' => $w), JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE);
+    $saved = false;
+    if ($json !== false) {
+        $data = "<?php http_response_code(404); exit; ?>\n" . $json . "\n";
+        ftruncate($h, 0);
+        rewind($h);
+        $saved = fwrite($h, $data) === strlen($data) && fflush($h);
+        if (!$saved) ftruncate($h, 0); // a full disk: don't leave half a state behind
+    }
+    @flock($h, LOCK_UN);
+    fclose($h);
+    if (!$saved) @unlink($file);
+    $res = fm_walk_result($w, $first) + array('more' => !$done && $saved);
+    if (!$done && !$saved) $res['message'] = 'The count could not be saved to carry on (is the disk full?), so these are lower bounds.';
+    return $res;
+}
+
+/** The walk for one folder (Properties, folder sizes in the list): array(tops, base_rel) or null; $rel from the root */
+function fm_walk_target($rel)
+{
+    $rel = fm_clean_path($rel);
+    $abs = $rel === '' ? FM_ROOT_PATH : rtrim(FM_ROOT_PATH, '/') . '/' . $rel;
+    if (!is_dir($abs)) return null;
+    $parent = fm_get_parent_path($rel);
+    return array(array(($rel === '' ? '' : basename($rel)) => $abs), $parent === false ? '' : (string) $parent);
+}
+
+/** Folder sizes from a stored count of the folder $rel (no counting): array(sizes, more, age) or null */
+function fm_walk_sizes($rel)
+{
+    $t = fm_walk_target($rel);
+    $res = $t ? fm_walk_job($t[0], $t[1], true, false, 0, true) : null;
+    if (!$res) return null;
+    $sizes = array();
+    foreach ($res['parts'] as $p) {
+        if ($p['kind'] === 'folder') $sizes[$p['name']] = $p['bytes'];
+    }
+    return array('sizes' => $sizes, 'more' => !empty($res['more']), 'age' => $res['cached']);
 }
 
 /**
@@ -12086,6 +12729,7 @@ function fm_show_nav_path($path, $show_bulk = false)
                     <button type="button" class="fm-btn fm-btn-ghost" data-needs-selection disabled onclick="fm_copy_open()"><i class="fa fa-files-o" aria-hidden="true"></i><span><?php echo lng('Copy') ?></span></button>
                     <button type="button" class="fm-btn fm-btn-ghost" data-needs-selection disabled onclick="document.getElementById('a-zip').click()"><i class="fa fa-file-archive-o" aria-hidden="true"></i><span><?php echo lng('Zip') ?></span></button>
                     <button type="button" class="fm-btn fm-btn-ghost" data-needs-selection disabled onclick="document.getElementById('a-tar').click()"><i class="fa fa-archive" aria-hidden="true"></i><span><?php echo lng('Tar') ?></span></button>
+                    <button type="button" class="fm-btn fm-btn-ghost" data-needs-selection disabled onclick="fm_props_selected()" title="Total size and details of the selected items"><i class="fa fa-info-circle" aria-hidden="true"></i><span>Properties</span></button>
                     <span class="fm-divider" aria-hidden="true"></span>
                     <button type="button" class="fm-btn fm-btn-danger" data-needs-selection disabled onclick="document.getElementById('a-delete').click()"><i class="fa fa-trash-o" aria-hidden="true"></i><span><?php echo lng('Delete') ?></span></button>
                 </div>
@@ -13164,6 +13808,524 @@ function fm_show_theme_css()
                 background: var(--fm-danger-soft);
                 color: var(--fm-danger);
                 box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--fm-danger) 35%, transparent);
+            }
+
+            /* ---- Properties dialog ---- */
+            .fm-props-modal .modal-dialog {
+                max-width: 860px;
+            }
+
+            .fm-props-head {
+                gap: 12px;
+            }
+
+            .fm-props-titles {
+                display: flex;
+                flex-direction: column;
+                min-width: 0;
+                flex: 1 1 auto;
+            }
+
+            .fm-props-titles h5 {
+                overflow: hidden;
+                text-overflow: ellipsis;
+                white-space: nowrap;
+                font-size: 17px;
+                font-weight: 650;
+            }
+
+            .fm-props-titles span {
+                color: var(--fm-muted);
+                font-size: 12.5px;
+                overflow: hidden;
+                text-overflow: ellipsis;
+                white-space: nowrap;
+            }
+
+            .fm-props-multi {
+                display: inline-grid;
+                place-items: center;
+                width: 40px;
+                height: 40px;
+                border-radius: 10px;
+                background: var(--fm-accent-soft);
+                color: var(--fm-ic-select);
+                font-size: 18px;
+            }
+
+            .fm-props-modal .modal-body {
+                display: flex;
+                flex-direction: column;
+                gap: 14px;
+                background: var(--fm-tier);
+            }
+
+            .fm-props-loading,
+            .fm-props-error,
+            .fm-props-none {
+                display: flex;
+                align-items: center;
+                gap: 8px;
+                margin: 0;
+                padding: 10px 2px;
+                color: var(--fm-muted);
+                font-size: 13.5px;
+            }
+
+            .fm-props-error {
+                color: var(--fm-danger);
+            }
+
+            .fm-props-loading .btn-link {
+                margin-left: auto;
+            }
+
+            .fm-props-grid {
+                display: grid;
+                grid-template-columns: repeat(2, minmax(0, 1fr));
+                gap: 12px;
+                align-items: start;
+            }
+
+            .fm-props-card,
+            .fm-props-branch {
+                min-width: 0;
+                padding: 12px 14px;
+                border: 1px solid var(--fm-line);
+                border-radius: 12px;
+                background: var(--fm-surface);
+                box-shadow: var(--fm-shadow);
+            }
+
+            .fm-props-card h6,
+            .fm-props-branch h6 {
+                margin: 0 0 8px;
+                color: var(--fm-ink);
+                font-size: 13px;
+                font-weight: 650;
+            }
+
+            .fm-props-card h6 i {
+                width: 16px;
+                color: var(--fm-ic-select);
+            }
+
+            .fm-props-card dl {
+                margin: 0;
+            }
+
+            .fm-props-row {
+                display: grid;
+                grid-template-columns: 112px minmax(0, 1fr);
+                gap: 10px;
+                padding: 5px 0;
+                border-top: 1px solid var(--fm-line);
+                font-size: 13px;
+            }
+
+            .fm-props-row:first-child {
+                border-top: 0;
+            }
+
+            .fm-props-row dt {
+                color: var(--fm-muted);
+                font-weight: 500;
+            }
+
+            .fm-props-row dd {
+                display: flex;
+                align-items: flex-start;
+                gap: 6px;
+                margin: 0;
+                min-width: 0;
+                color: var(--fm-ink);
+                font-weight: 500;
+            }
+
+            .fm-props-row dd > span {
+                min-width: 0;
+                overflow-wrap: anywhere;
+            }
+
+            .fm-props-row dd.is-mono > span {
+                font-family: var(--fm-mono);
+                font-size: 12.5px;
+            }
+
+            .fm-props-copy,
+            .fm-props-hash-btn {
+                flex: 0 0 auto;
+                border: 1px solid var(--fm-line-strong);
+                border-radius: 6px;
+                background: var(--fm-surface);
+                color: var(--fm-muted);
+                font-size: 12px;
+                line-height: 1;
+                padding: 4px 7px;
+            }
+
+            .fm-props-copy {
+                margin-left: auto;
+            }
+
+            .fm-props-copy:hover,
+            .fm-props-hash-btn:hover {
+                color: var(--fm-accent);
+                border-color: var(--fm-accent);
+            }
+
+            .fm-props-hash-btn {
+                font-family: inherit;
+                font-size: 12.5px;
+                padding: 3px 10px;
+            }
+
+            .fm-props-branch-head {
+                display: flex;
+                align-items: center;
+                gap: 16px;
+            }
+
+            .fm-props-branch-head > div {
+                display: flex;
+                flex-direction: column;
+                gap: 2px;
+                flex: 1 1 auto;
+                min-width: 0;
+            }
+
+            .fm-props-branch-head strong {
+                font-size: 14px;
+            }
+
+            .fm-props-branch-head span {
+                color: var(--fm-muted);
+                font-size: 12.5px;
+            }
+
+            .fm-props-branch-head .btn {
+                flex: 0 0 auto;
+                white-space: nowrap;
+            }
+
+            #js-props-tree:not(:empty) {
+                margin-top: 12px;
+                padding-top: 12px;
+                border-top: 1px solid var(--fm-line);
+            }
+
+            .fm-props-stats {
+                display: grid;
+                grid-template-columns: repeat(4, minmax(0, 1fr));
+                gap: 10px;
+            }
+
+            .fm-props-stats > div {
+                display: flex;
+                flex-direction: column;
+                gap: 2px;
+                padding: 8px 12px;
+                border-radius: 10px;
+                background: var(--fm-tier);
+            }
+
+            .fm-props-stats span {
+                color: var(--fm-muted);
+                font-size: 12px;
+            }
+
+            .fm-props-stats strong {
+                font-size: 18px;
+                font-weight: 650;
+                font-variant-numeric: tabular-nums;
+                white-space: nowrap;
+            }
+
+            .fm-props-notes {
+                display: flex;
+                flex-wrap: wrap;
+                gap: 4px 16px;
+                margin: 8px 0 0;
+                padding: 0;
+                list-style: none;
+                color: var(--fm-muted);
+                font-size: 12.5px;
+            }
+
+            .fm-props-progress {
+                display: flex;
+                flex-wrap: wrap;
+                align-items: center;
+                gap: 4px 10px;
+                margin-bottom: 12px;
+                padding: 8px 12px;
+                border-radius: 10px;
+                background: var(--fm-accent-soft);
+                color: var(--fm-ink);
+                font-size: 13px;
+            }
+
+            .fm-props-progress b {
+                font-variant-numeric: tabular-nums;
+            }
+
+            .fm-props-progress small {
+                flex: 1 1 100%;
+                min-width: 0;
+                overflow: hidden;
+                text-overflow: ellipsis;
+                white-space: nowrap;
+                color: var(--fm-muted);
+                font-family: var(--fm-mono);
+                font-size: 12px;
+            }
+
+            .fm-props-progress.is-paused {
+                background: var(--fm-warning-soft);
+            }
+
+            .fm-props-progress.is-paused i {
+                color: var(--fm-warning);
+            }
+
+            .fm-props-progress.is-paused small {
+                font-family: inherit;
+            }
+
+            .fm-props-notes li.is-warn {
+                color: var(--fm-warning);
+            }
+
+            .fm-props-disk {
+                margin-top: 12px;
+            }
+
+            .fm-props-disk-head {
+                display: flex;
+                justify-content: space-between;
+                margin-bottom: 5px;
+                color: var(--fm-muted);
+                font-size: 12.5px;
+            }
+
+            .fm-props-disk-head b {
+                color: var(--fm-ink);
+            }
+
+            .fm-props-diskbar,
+            .fm-props-typebar {
+                display: flex;
+                height: 10px;
+                overflow: hidden;
+                border-radius: 6px;
+                background: color-mix(in srgb, var(--fm-success) 22%, var(--fm-surface));
+            }
+
+            .fm-props-diskbar .is-mine,
+            .fm-props-legend i.is-mine {
+                background: var(--fm-ic-select);
+            }
+
+            .fm-props-diskbar .is-used,
+            .fm-props-legend i.is-used {
+                background: var(--fm-line-strong);
+            }
+
+            .fm-props-typebar > span + span {
+                box-shadow: inset 1px 0 0 var(--fm-surface);
+            }
+
+            .fm-props-legend {
+                display: flex;
+                flex-wrap: wrap;
+                gap: 4px 14px;
+                margin: 6px 0 0;
+                padding: 0;
+                list-style: none;
+                color: var(--fm-muted);
+                font-size: 12px;
+            }
+
+            .fm-props-legend span,
+            .fm-props-legend li {
+                display: inline-flex;
+                align-items: center;
+                gap: 5px;
+            }
+
+            .fm-props-legend i {
+                display: inline-block;
+                width: 9px;
+                height: 9px;
+                border-radius: 3px;
+                background: color-mix(in srgb, var(--fm-success) 22%, var(--fm-surface));
+            }
+
+            .fm-props-legend b {
+                color: var(--fm-ink);
+                font-weight: 600;
+            }
+
+            .fm-props-legend small {
+                opacity: .75;
+            }
+
+            .fm-props-legend small::before {
+                content: "· ";
+            }
+
+            .fm-props-cols {
+                display: grid;
+                grid-template-columns: repeat(2, minmax(0, 1fr));
+                gap: 18px;
+                margin-top: 14px;
+            }
+
+            .fm-props-cols section,
+            .fm-props-types {
+                min-width: 0;
+            }
+
+            .fm-props-types {
+                margin-top: 14px;
+            }
+
+            .fm-props-bars,
+            .fm-props-files,
+            .fm-props-picked ul {
+                margin: 0;
+                padding: 0;
+                list-style: none;
+            }
+
+            .fm-props-bars li,
+            .fm-props-files li,
+            .fm-props-picked li {
+                display: flex;
+                align-items: center;
+                gap: 9px;
+                padding: 4px 0;
+                min-width: 0;
+                font-size: 13px;
+            }
+
+            .fm-props-bar-main {
+                flex: 1 1 auto;
+                min-width: 0;
+            }
+
+            .fm-props-bar-text {
+                display: flex;
+                gap: 8px;
+                justify-content: space-between;
+            }
+
+            .fm-props-bar-text > a,
+            .fm-props-bar-text > span,
+            .fm-props-files a span,
+            .fm-props-files a small,
+            .fm-props-picked li span {
+                overflow: hidden;
+                text-overflow: ellipsis;
+                white-space: nowrap;
+            }
+
+            .fm-props-bar-text b,
+            .fm-props-files b {
+                flex: 0 0 auto;
+                font-weight: 600;
+                font-variant-numeric: tabular-nums;
+            }
+
+            .fm-props-bar {
+                height: 5px;
+                margin-top: 3px;
+                border-radius: 3px;
+                background: var(--fm-tier);
+            }
+
+            .fm-props-bar span {
+                display: block;
+                height: 100%;
+                border-radius: 3px;
+                background: var(--fm-ic-select);
+            }
+
+            .fm-props-bars small {
+                color: var(--fm-muted);
+                font-size: 11.5px;
+            }
+
+            .fm-props-files a {
+                display: flex;
+                flex-direction: column;
+                flex: 1 1 auto;
+                min-width: 0;
+                color: var(--fm-ink);
+                text-decoration: none;
+            }
+
+            .fm-props-files a:hover span {
+                color: var(--fm-accent);
+                text-decoration: underline;
+            }
+
+            .fm-props-files a small {
+                color: var(--fm-muted);
+                font-family: var(--fm-mono);
+                font-size: 11.5px;
+            }
+
+            .fm-props-picked ul {
+                display: grid;
+                grid-template-columns: repeat(2, minmax(0, 1fr));
+                gap: 0 16px;
+                max-height: 210px;
+                overflow: auto;
+            }
+
+            .fm-size-folder {
+                color: var(--fm-ink);
+            }
+
+            .fm-summary .fm-summary-btn {
+                margin-left: auto;
+                padding: 0;
+                border: 0;
+                background: none;
+                color: var(--fm-accent);
+                font-size: 13px;
+                font-weight: 500;
+            }
+
+            .fm-summary .fm-summary-btn:hover {
+                text-decoration: underline;
+            }
+
+            .fm-summary .fm-summary-btn:disabled {
+                color: var(--fm-muted);
+                text-decoration: none;
+            }
+
+            @media (max-width: 640px) {
+                .fm-props-grid,
+                .fm-props-cols,
+                .fm-props-picked ul {
+                    grid-template-columns: minmax(0, 1fr);
+                }
+
+                .fm-props-stats {
+                    grid-template-columns: repeat(2, minmax(0, 1fr));
+                }
+
+                .fm-props-branch-head {
+                    flex-direction: column;
+                    align-items: stretch;
+                }
+
+                .fm-props-row {
+                    grid-template-columns: 96px minmax(0, 1fr);
+                }
             }
 
 
@@ -21201,6 +22363,13 @@ function fm_show_theme_css()
                 color: var(--fm-ic-download);
             }
 
+            /* Properties: the same colour as File details */
+            #main-table .inline-actions > a > i.fa-info-circle,
+            .fm-topbar .fm-selection .fm-btn i.fa-info-circle,
+            .fm-summary .fm-summary-btn i {
+                color: var(--fm-accent);
+            }
+
             .dropdown-menu .dropdown-item i.fa-cog,
             .dropdown-menu .dropdown-item i.fa-question-circle {
                 color: var(--fm-ic-neutral);
@@ -22628,6 +23797,27 @@ function fm_show_header_login()
             </div>
             <?php endif; ?>
 
+            <!-- Properties: one file or folder, or the selection -->
+            <div class="modal fade fm-props-modal" id="fm-props" tabindex="-1" aria-labelledby="fm-props-title" aria-hidden="true" data-bs-theme="<?php echo FM_THEME; ?>">
+                <div class="modal-dialog modal-lg modal-dialog-centered modal-dialog-scrollable">
+                    <div class="modal-content">
+                        <div class="modal-header fm-props-head">
+                            <span class="fm-props-badge" id="js-props-badge"></span>
+                            <div class="fm-props-titles">
+                                <h5 class="modal-title" id="fm-props-title">Properties</h5>
+                                <span id="js-props-sub"></span>
+                            </div>
+                            <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+                        </div>
+                        <div class="modal-body" id="js-props-body"></div>
+                        <div class="modal-footer">
+                            <button type="button" class="btn btn-outline-secondary me-auto" id="js-props-back" hidden><i class="fa fa-arrow-left" aria-hidden="true"></i> Back</button>
+                            <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">Close</button>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
             <!-- Advance Search Modal -->
             <div class="modal fade" id="searchModal" tabindex="-1" role="dialog" aria-labelledby="searchModalLabel" aria-hidden="true" data-bs-theme="<?php echo FM_THEME; ?>">
                 <div class="modal-dialog modal-lg modal-dialog-scrollable" role="document">
@@ -23696,6 +24886,417 @@ function fm_show_header_login()
 
             function fm_esc(t) {
                 return $('<div>').text(t).html();
+            }
+
+            // ---- Properties dialog: one item (row button), a selection, and folder sizes in the list ----
+            var fmProps = {
+                path: <?php echo json_encode(FM_PATH) ?>,
+                req: null,
+                history: [],
+                cur: null
+            };
+
+            function fm_bytes(b) {
+                b = Number(b) || 0;
+                var u = ['B', 'KB', 'MB', 'GB', 'TB', 'PB'], i = b > 0 ? Math.min(Math.floor(Math.log(b) / Math.log(1024)), u.length - 1) : 0;
+                return (Math.round(b / Math.pow(1024, i) * 100) / 100) + ' ' + u[i];
+            }
+
+            function fm_num(n) {
+                return Number(n || 0).toLocaleString('en-US');
+            }
+
+            function fm_props_post(data, done, fail) {
+                var fd = new FormData();
+                fd.append('ajax', 'true');
+                fd.append('type', 'props');
+                fd.append('token', window.csrf);
+                Object.keys(data).forEach(function(k) {
+                    [].concat(data[k]).forEach(function(v) {
+                        fd.append(k, v);
+                    });
+                });
+                return $.ajax({
+                    url: window.location.href,
+                    type: 'POST',
+                    data: fd,
+                    processData: false,
+                    contentType: false,
+                    dataType: 'json',
+                    timeout: 180000,
+                    success: function(r) {
+                        r && r.ok ? done(r) : fail(r && r.message ? r.message : 'Something went wrong.');
+                    },
+                    error: function(xhr, status) {
+                        if (status === 'abort') return;
+                        var t = xhr && (xhr.status === 403 || xhr.status === 401) && typeof xhr.responseText === 'string' ? $.trim(xhr.responseText) : '';
+                        fail(t && t.length < 200 && t.charAt(0) !== '<' ? t : (status === 'timeout' || (xhr && (xhr.status === 504 || xhr.status === 502)) ? 'The web server stopped waiting for the answer. Try again: a second count is faster, because the disk has the folder list cached by then.' : 'The server could not answer. Try again.'));
+                    }
+                });
+            }
+
+            function fm_props_abort() {
+                if (fmProps.req) fmProps.req.abort();
+                fmProps.req = null;
+            }
+
+            function fm_props_copy(text, what) {
+                var done = function() { toast(what + ' copied to clipboard'); };
+                var fail = function() { toast('Could not copy', 'error'); };
+                if (navigator.clipboard && window.isSecureContext) {
+                    navigator.clipboard.writeText(text).then(done, fail);
+                    return;
+                }
+                var ta = document.createElement('textarea');
+                ta.value = text;
+                ta.style.position = 'fixed';
+                ta.style.opacity = '0';
+                document.body.appendChild(ta);
+                ta.select();
+                try {
+                    document.execCommand('copy') ? done() : fail();
+                } catch (e) {
+                    fail();
+                }
+                document.body.removeChild(ta);
+            }
+
+            function fm_props_show() {
+                var m = document.getElementById('fm-props');
+                if (!m.classList.contains('show')) bootstrap.Modal.getOrCreateInstance(m).show();
+            }
+
+            function fm_props_head(badge, title, sub) {
+                $('#js-props-badge').html(badge);
+                $('#fm-props-title').text(title);
+                $('#js-props-sub').text(sub);
+                $('#js-props-back').prop('hidden', !fmProps.history.length);
+            }
+
+            // row button: data-props holds the name in the open folder
+            function fm_props_row(link) {
+                fmProps.history = [];
+                fm_props_open((fmProps.path ? fmProps.path + '/' : '') + link.getAttribute('data-props'));
+                return false;
+            }
+
+            function fm_props_open(rel, back) {
+                fm_props_abort();
+                if (!back && fmProps.cur) fmProps.history.push(fmProps.cur);
+                fmProps.cur = {rel: rel};
+                fm_props_head('<span class="fm-ficon is-plain is-lg" aria-hidden="true"></span>', rel.split('/').pop() || '/', '');
+                $('#js-props-body').html('<div class="fm-props-loading"><span class="spinner-border spinner-border-sm" aria-hidden="true"></span> Reading the details…</div>');
+                fm_props_show();
+                fmProps.req = fm_props_post({op: 'info', path: rel}, fm_props_render, function(msg) {
+                    $('#js-props-body').html('<div class="fm-props-error"><i class="fa fa-exclamation-circle" aria-hidden="true"></i> ' + fm_esc(msg) + '</div>');
+                });
+            }
+
+            function fm_props_back() {
+                var prev = fmProps.history.pop();
+                if (!prev) return;
+                fmProps.cur = null;
+                prev.items ? fm_props_selected(prev.items, true) : fm_props_open(prev.rel, true);
+            }
+
+            function fm_props_rows(rows) {
+                return rows.map(function(r) {
+                    var v = fm_esc(r[1]), cls = r[2] === 'mono' || r[2] === 'url' ? ' is-mono' : '';
+                    if (r[2] === 'url') v = '<a href="' + fm_esc(r[1]) + '" target="_blank" rel="noopener">' + v + '</a>';
+                    var copy = cls ? '<button type="button" class="fm-props-copy" title="Copy" data-copy="' + fm_esc(r[1]) + '" data-what="' + fm_esc(r[0]) + '"><i class="fa fa-clipboard" aria-hidden="true"></i></button>' : '';
+                    return '<div class="fm-props-row"' + (r[3] ? ' title="' + fm_esc(r[3]) + '"' : '') + '><dt>' + fm_esc(r[0]) + '</dt><dd class="' + cls + '"><span>' + v + '</span>' + copy + '</dd></div>';
+                }).join('');
+            }
+
+            function fm_props_render(d) {
+                fmProps.req = null;
+                fmProps.cur = {rel: d.rel, kind: d.kind};
+                fm_props_head(d.badge, d.name, d.kind === 'folder' ? 'Folder properties' : 'File properties');
+                var html = '';
+                if (d.kind === 'folder') {
+                    html += '<section class="fm-props-branch" id="js-props-branch">' +
+                        '<div class="fm-props-branch-head"><div><strong>Size of everything inside</strong><span>All files in this folder and in every folder below it. Items hidden by the settings aren\'t counted; links aren\'t followed.</span></div>' +
+                        '<button type="button" class="btn btn-primary" id="js-props-calc" data-act="calc"><i class="fa fa-calculator" aria-hidden="true"></i> Calculate size</button></div>' +
+                        '<div id="js-props-tree"></div></section>';
+                }
+                html += '<div class="fm-props-grid">';
+                d.groups.forEach(function(g) {
+                    html += '<section class="fm-props-card"><h6><i class="fa ' + g[1] + '" aria-hidden="true"></i> ' + fm_esc(g[0]) + '</h6><dl>' + fm_props_rows(g[2]) + '</dl></section>';
+                });
+                if (d.hash) {
+                    html += '<section class="fm-props-card fm-props-hashes"><h6><i class="fa fa-key" aria-hidden="true"></i> Checksums</h6><dl>' +
+                        [['md5', 'MD5'], ['sha1', 'SHA-1'], ['sha256', 'SHA-256']].map(function(a) {
+                            return '<div class="fm-props-row"><dt>' + a[1] + '</dt><dd class="is-mono" data-algo="' + a[0] + '"><button type="button" class="fm-props-hash-btn" data-algo="' + a[0] + '">Calculate</button></dd></div>';
+                        }).join('') + '</dl></section>';
+                }
+                html += '</div>';
+                $('#js-props-body').html(html).scrollTop(0);
+                if (d.tree) {
+                    fmProps.cur.last = d.tree;
+                    fm_props_tree_render(d.tree, fmProps.cur, d.tree.more ? 'paused' : 'done');
+                    fm_props_btn(d.tree.more ? 'paused' : 'done');
+                }
+            }
+
+            function fm_props_hash(btn) {
+                var algo = btn.getAttribute('data-algo'), dd = btn.parentNode, rel = fmProps.cur.rel;
+                btn.disabled = true;
+                btn.innerHTML = '<span class="spinner-border spinner-border-sm" aria-hidden="true"></span> Reading…';
+                fm_props_post({op: 'hash', path: rel, algo: algo}, function(r) {
+                    if (!fmProps.cur || fmProps.cur.rel !== rel) return;
+                    dd.innerHTML = '<span>' + fm_esc(r.hash) + '</span><button type="button" class="fm-props-copy" title="Copy" data-copy="' + fm_esc(r.hash) + '" data-what="' + fm_esc(algo.toUpperCase()) + '"><i class="fa fa-clipboard" aria-hidden="true"></i></button>';
+                }, function(msg) {
+                    btn.disabled = false;
+                    btn.textContent = 'Calculate';
+                    toast(fm_esc(msg), 'error');
+                });
+            }
+
+            // selection bar: the ticked items, measured right away
+            function fm_props_selected(names, back) {
+                names = names || get_checkboxes().filter(function(cb) {
+                    return cb.checked;
+                }).map(function(cb) {
+                    return cb.value;
+                });
+                if (!names.length) return;
+                fm_props_abort();
+                if (!back) fmProps.history = [];
+                fmProps.cur = {items: names, rel: fmProps.path};
+                var nd = names.filter(fm_row_is_folder).length, nf = names.length - nd;
+                fm_props_head('<span class="fm-props-multi" aria-hidden="true"><i class="fa fa-clone"></i></span>', names.length + ' selected items',
+                    [nd ? nd + (nd === 1 ? ' folder' : ' folders') : '', nf ? nf + (nf === 1 ? ' file' : ' files') : ''].filter(Boolean).join(', ') + ' in /' + fmProps.path);
+                $('#js-props-body').html('<section class="fm-props-branch" id="js-props-branch"><div class="fm-props-branch-head"><div><strong>Size of the selection</strong><span>The selected files plus everything inside the selected folders. Items hidden by the settings aren\'t counted; links aren\'t followed.</span></div>' +
+                    '<button type="button" class="btn btn-primary" id="js-props-calc" data-act="calc"><i class="fa fa-calculator" aria-hidden="true"></i> Calculate size</button></div><div id="js-props-tree"></div></section>' +
+                    '<section class="fm-props-card fm-props-picked"><h6><i class="fa fa-check-square-o" aria-hidden="true"></i> Selected</h6><ul>' + names.map(function(n) {
+                        return '<li>' + fm_file_badge(n, fm_row_is_folder(n)) + '<span>' + fm_esc(n) + '</span></li>';
+                    }).join('') + '</ul></section>');
+                fm_props_show();
+                fm_props_tree();
+            }
+
+            // the button in the size section: what clicking it does next
+            function fm_props_btn(state) {
+                var b = {calc: ['btn-primary', 'fa-calculator', 'Calculate size'], running: ['btn-outline-secondary', 'fa-stop', 'Stop'], paused: ['btn-primary', 'fa-play', 'Continue counting'], done: ['btn-outline-secondary', 'fa-refresh', 'Recalculate']}[state];
+                // a new button rather than swapped classes: Bootstrap's colour transition kept the old colours
+                $('#js-props-calc').replaceWith('<button type="button" class="btn ' + b[0] + '" id="js-props-calc" data-act="' + state + '"><i class="fa ' + b[1] + '" aria-hidden="true"></i> ' + b[2] + '</button>');
+            }
+
+            function fm_props_ticker(t0) {
+                clearInterval(fmProps.tick);
+                fmProps.tick = t0 ? setInterval(function() {
+                    $('#js-props-secs').text(fm_secs((Date.now() - t0) / 1000));
+                }, 1000) : null;
+            }
+
+            function fm_secs(s) {
+                s = Math.round(s);
+                return s < 60 ? s + ' s' : Math.floor(s / 60) + ' min ' + (s % 60) + ' s';
+            }
+
+            function fm_age(s) {
+                return s < 60 ? 'just now' : (s < 3600 ? Math.round(s / 60) + ' min ago' : Math.round(s / 3600) + ' h ago');
+            }
+
+            // count the branch in steps of about 25 s: the server keeps its place, so each request carries on where the last stopped
+            function fm_props_tree(fresh) {
+                var cur = fmProps.cur, box = $('#js-props-tree'), t0 = Date.now();
+                if (!cur) return;
+                fm_props_abort();
+                var run = cur.run = (cur.run || 0) + 1;
+                fm_props_btn('running');
+                if (fresh || !cur.last) {
+                    cur.last = null;
+                    box.html('<div class="fm-props-progress"><span class="spinner-border spinner-border-sm" aria-hidden="true"></span> <span>Counting… <b id="js-props-secs">0 s</b></span></div>');
+                }
+                fm_props_ticker(t0);
+                var step = function(first) {
+                    var data = cur.items ? {op: 'tree', path: cur.rel, 'file[]': cur.items} : {op: 'tree', path: cur.rel};
+                    if (first && fresh) data.fresh = 1;
+                    fmProps.req = fm_props_post(data, function(r) {
+                        if (fmProps.cur !== cur || cur.run !== run) return;
+                        fmProps.req = null;
+                        cur.last = r;
+                        if (r.more) {
+                            fm_props_tree_render(r, cur, 'running', t0);
+                            setTimeout(function() {
+                                if (fmProps.cur === cur && cur.run === run) step(false);
+                            }, r.busy ? 2000 : 30);
+                        } else {
+                            fm_props_ticker(0);
+                            fm_props_tree_render(r, cur, 'done');
+                            fm_props_btn('done');
+                        }
+                    }, function(msg) {
+                        if (fmProps.cur !== cur || cur.run !== run) return;
+                        fmProps.req = null;
+                        fm_props_ticker(0);
+                        if (cur.last) fm_props_tree_render(cur.last, cur, 'paused');
+                        else box.empty();
+                        box.prepend('<div class="fm-props-error"><i class="fa fa-exclamation-circle" aria-hidden="true"></i> ' + fm_esc(msg) + '</div>');
+                        fm_props_btn(cur.last ? 'paused' : 'calc');
+                    });
+                };
+                step(true);
+            }
+
+            // Stop: the server keeps the count for an hour, so Continue carries on from there
+            function fm_props_stop() {
+                var cur = fmProps.cur;
+                if (!cur) return;
+                cur.run = (cur.run || 0) + 1;
+                fm_props_abort();
+                fm_props_ticker(0);
+                if (cur.last) {
+                    fm_props_tree_render(cur.last, cur, 'paused');
+                    fm_props_btn('paused');
+                } else {
+                    $('#js-props-tree').html('<p class="fm-props-none">Stopped.</p>');
+                    fm_props_btn('calc');
+                }
+            }
+
+            var fmTypeColors = ['--fm-ic-copy', '--fm-ic-archive', '--fm-ic-tar', '--fm-ic-link', '--fm-ic-edit', '--fm-ic-pink', '--fm-ic-indigo', '--fm-ic-cyan', '--fm-ic-download', '--fm-ic-delete', '--fm-ic-zip', '--fm-ic-select'];
+
+            function fm_props_tree_render(r, cur, state, t0) {
+                var pre = r.partial ? '≥ ' : '', html = '', base = cur.items ? fmProps.path : cur.rel;
+                if (state === 'running') {
+                    html += '<div class="fm-props-progress"><span class="spinner-border spinner-border-sm" aria-hidden="true"></span><span>Counting… <b>' + fm_num(r.items) + '</b> items so far · <b id="js-props-secs">' + fm_secs((Date.now() - t0) / 1000) + '</b></span>' +
+                        (r.at ? '<small title="' + fm_esc(r.at) + '">now in ' + fm_esc(r.at) + '</small>' : '') + '</div>';
+                } else if (state === 'paused') {
+                    html += '<div class="fm-props-progress is-paused"><i class="fa fa-pause-circle" aria-hidden="true"></i><span>Paused after <b>' + fm_num(r.items) + '</b> items, so these are lower bounds.</span><small>The count is kept for an hour: Continue carries on from here.</small></div>';
+                }
+                html += '<div class="fm-props-stats">' +
+                    '<div><span>Size</span><strong title="' + fm_num(r.bytes) + ' bytes">' + pre + fm_bytes(r.bytes) + '</strong></div>' +
+                    '<div><span>On disk</span><strong title="' + fm_num(r.disk) + ' bytes">' + pre + fm_bytes(r.disk) + '</strong></div>' +
+                    '<div><span>Files</span><strong>' + pre + fm_num(r.files) + '</strong></div>' +
+                    '<div><span>Folders</span><strong>' + pre + fm_num(r.folders) + '</strong></div>' +
+                    '</div>';
+                var notes = [];
+                if (r.message) notes.push(['is-warn', 'fa-exclamation-triangle', fm_esc(r.message)]);
+                if (r.unreadable) notes.push(['is-warn', 'fa-ban', fm_num(r.unreadable) + (r.unreadable === 1 ? ' item' : ' items') + ' could not be read and are not counted.']);
+                if (r.links) notes.push(['', 'fa-link', fm_num(r.links) + (r.links === 1 ? ' link was' : ' links were') + ' counted as links, without what they point to.']);
+                if (r.skipped) notes.push(['', 'fa-microchip', 'System folders (/proc, /sys, /dev, /run) are skipped: they hold no real files.']);
+                if (r.hidden) notes.push(['', 'fa-eye-slash', fm_num(r.hidden) + (r.hidden === 1 ? ' item is' : ' items are') + ' hidden by the settings and not counted.']);
+                if (state === 'done') notes.push(['', 'fa-clock-o', r.cached != null ? 'Counted ' + fm_age(r.cached) + ' (' + fm_num(r.items) + ' items in ' + fm_secs(r.seconds) + ').' : 'Counted ' + fm_num(r.items) + ' items in ' + fm_secs(r.seconds) + (r.steps > 1 ? ', in ' + r.steps + ' steps.' : '.')]);
+                html += '<ul class="fm-props-notes">' + notes.map(function(n) {
+                    return '<li class="' + n[0] + '"><i class="fa ' + n[1] + '" aria-hidden="true"></i> ' + n[2] + '</li>';
+                }).join('') + '</ul>';
+                if (r.disk_space) {
+                    var tot = r.disk_space.total, free = r.disk_space.free, used = tot - free, mine = r.disk > used ? 0 : r.disk;
+                    html += '<div class="fm-props-disk"><div class="fm-props-disk-head"><span><i class="fa fa-hdd-o" aria-hidden="true"></i> Disk</span><span><b>' + fm_bytes(free) + '</b> free of ' + fm_bytes(tot) + '</span></div>' +
+                        '<div class="fm-props-diskbar" role="img" aria-label="' + (cur.items ? 'Selection' : 'This folder') + ' ' + fm_bytes(mine) + ', other used ' + fm_bytes(used - mine) + ', free ' + fm_bytes(free) + '">' +
+                        '<span class="is-mine" style="width:' + (mine / tot * 100) + '%"></span><span class="is-used" style="width:' + ((used - mine) / tot * 100) + '%"></span></div>' +
+                        '<div class="fm-props-legend">' + (r.disk > used ? '<span><i class="is-used"></i>Used ' + fm_bytes(used) + '</span><span><i></i>Free ' + fm_bytes(free) + '</span><span><i class="fa fa-info-circle" aria-hidden="true"></i> ' + (cur.items ? 'The selection' : 'This folder') + ' counts more than the disk holds: it reaches other disks or mounts (such as Docker layers) that show the same files again.</span>' :
+                            '<span><i class="is-mine"></i>' + (cur.items ? 'Selection' : 'This folder') + ' ' + fm_bytes(mine) + ' (' + (Math.round(mine / tot * 1000) / 10) + '%)</span><span><i class="is-used"></i>Other used ' + fm_bytes(used - mine) + '</span><span><i></i>Free ' + fm_bytes(free) + '</span>') + '</div></div>';
+                }
+                // where the space goes: items inside (or the selected items) and the largest files
+                var parts = r.parts.filter(function(p) {
+                        return p.bytes > 0 || p.kind === 'folder';
+                    }).slice(0, 10),
+                    max = parts.length ? Math.max(parts[0].bytes, 1) : 1;
+                html += '<div class="fm-props-cols">';
+                html += '<section><h6>' + (cur.items ? 'Selected items' : 'Biggest items inside') + '</h6>' + (parts.length ? '<ol class="fm-props-bars">' + parts.map(function(p) {
+                    var label = p.kind === 'files' ? 'Files directly in this folder' : p.name,
+                        rel = (base ? base + '/' : '') + p.name,
+                        meta = p.kind === 'folder' ? fm_num(p.files) + (p.files === 1 ? ' file' : ' files') : (p.kind === 'files' ? fm_num(p.files) + (p.files === 1 ? ' file' : ' files') : ''),
+                        badge = p.kind === 'files' ? '<span class="fm-ficon is-plain" aria-hidden="true"></span>' : fm_file_badge(p.name, p.kind === 'folder');
+                    var name = p.kind === 'folder' ? '<a href="#" class="js-props-open" data-rel="' + fm_esc(rel) + '" title="Show the properties of ' + fm_esc(p.name) + '">' + fm_esc(label) + '</a>' : '<span title="' + fm_esc(label) + '">' + fm_esc(label) + '</span>';
+                    return '<li>' + badge + '<div class="fm-props-bar-main"><div class="fm-props-bar-text">' + name + '<b>' + pre + fm_bytes(p.bytes) + '</b></div>' +
+                        '<div class="fm-props-bar"><span style="width:' + Math.max(p.bytes / max * 100, 0.5) + '%"></span></div>' + (meta ? '<small>' + meta + '</small>' : '') + '</div></li>';
+                }).join('') + '</ol>' : '<p class="fm-props-none">Nothing inside.</p>') + '</section>';
+                html += '<section><h6>Largest files</h6>' + (r.largest.length ? '<ol class="fm-props-files">' + r.largest.map(function(f) {
+                    var dir = f.path.indexOf('/') > -1 ? f.path.slice(0, f.path.lastIndexOf('/')) : '', name = f.path.split('/').pop(),
+                        inner = base && f.path.indexOf(base + '/') === 0 ? f.path.slice(base.length + 1) : f.path;
+                    return '<li>' + fm_file_badge(name, false) + '<a href="?p=' + encodeURIComponent(dir) + '&amp;view=' + encodeURIComponent(name) + '" title="' + fm_esc('/' + f.path) + '"><span>' + fm_esc(name) + '</span><small>' + fm_esc(inner.indexOf('/') > -1 ? inner.slice(0, inner.lastIndexOf('/')) : (cur.items ? '/' + base : 'in this folder')) + '</small></a><b>' + fm_bytes(f.bytes) + '</b></li>';
+                }).join('') + '</ol>' : '<p class="fm-props-none">No files.</p>') + '</section>';
+                html += '</div>';
+                // by type
+                if (r.types.length) {
+                    var tsum = r.types.reduce(function(s, t) { return s + t.bytes; }, 0) || 1;
+                    var col = function(i, t) { return t.ext === '*' ? 'var(--fm-line-strong)' : 'var(' + fmTypeColors[i % fmTypeColors.length] + ')'; };
+                    html += '<section class="fm-props-types"><h6>By file type</h6><div class="fm-props-typebar">' + r.types.map(function(t, i) {
+                        return '<span style="width:' + (t.bytes / tsum * 100) + '%;background:' + col(i, t) + '" title="' + fm_esc((t.ext === '*' ? 'Other types' : (t.ext ? '.' + t.ext : 'No extension')) + ': ' + fm_bytes(t.bytes)) + '"></span>';
+                    }).join('') + '</div><ul class="fm-props-legend is-types">' + r.types.map(function(t, i) {
+                        return '<li><i style="background:' + col(i, t) + '"></i><b>' + fm_esc(t.ext === '*' ? 'Other' : (t.ext ? '.' + t.ext : 'No ext.')) + '</b> ' + fm_bytes(t.bytes) + ' <small>' + fm_num(t.count) + '</small></li>';
+                    }).join('') + '</ul></section>';
+                }
+                $('#js-props-tree').html(html);
+            }
+
+            $(document).on('click', '#js-props-calc', function() {
+                    var act = this.getAttribute('data-act');
+                    act === 'running' ? fm_props_stop() : fm_props_tree(act === 'done');
+                })
+                .on('click', '.fm-props-hash-btn', function() { fm_props_hash(this); })
+                .on('click', '.fm-props-copy', function() { fm_props_copy(this.getAttribute('data-copy'), this.getAttribute('data-what')); })
+                .on('click', '.js-props-open', function(e) {
+                    e.preventDefault();
+                    fm_props_open(this.getAttribute('data-rel'));
+                })
+                .on('click', '#js-props-back', fm_props_back)
+                .on('hidden.bs.modal', '#fm-props', function() {
+                    fm_props_abort();
+                    fm_props_ticker(0);
+                    fmProps.cur = null;
+                    fmProps.history = [];
+                });
+
+            // folder sizes in the list: one count of the open folder (in steps, like Properties) fills every folder's Size cell
+            function fm_fill_sizes(sizes, partial) {
+                var pre = partial ? '≥ ' : '', total = Number($('#js-files-size').attr('data-bytes')) || 0;
+                $('#main-table tbody tr[data-folder]').each(function() {
+                    var n = this.getAttribute('data-folder'), td = $(this).find('td.fm-col-size')[0];
+                    if (!td || !(n in sizes)) return;
+                    var b = Number(sizes[n]);
+                    total += b;
+                    td.setAttribute('data-order', 'a-' + String(Math.round(b)).padStart(18, '0'));
+                    td.innerHTML = '<span class="fm-size-folder" title="' + fm_num(b) + ' bytes, everything inside">' + pre + fm_bytes(b) + '</span>';
+                    if (window.mainTable && mainTable.cell) mainTable.cell(td).invalidate('dom');
+                });
+                $('#js-files-size').text(pre + fm_bytes(total)).attr('title', 'Files here plus everything inside the folders');
+            }
+
+            function fm_folder_sizes(btn) {
+                var spin = '<span class="spinner-border spinner-border-sm" aria-hidden="true"></span> ';
+                if (btn.fmRun) {
+                    // Stop: the count is kept for an hour
+                    btn.fmRun = 0;
+                    if (btn.fmReq) btn.fmReq.abort();
+                    btn.innerHTML = '<i class="fa fa-play" aria-hidden="true"></i> Continue folder sizes';
+                    btn.setAttribute('data-fresh', '0');
+                    return;
+                }
+                var run = btn.fmRun = Date.now(), fresh = btn.getAttribute('data-fresh') === '1';
+                btn.innerHTML = spin + 'Counting… · Stop';
+                btn.title = 'Click to stop; the count is kept, so it can carry on later';
+                var step = function(first) {
+                    var data = {op: 'sizes', path: fmProps.path};
+                    if (first && fresh) data.fresh = 1;
+                    btn.fmReq = fm_props_post(data, function(r) {
+                        if (btn.fmRun !== run) return;
+                        fm_fill_sizes(r.sizes, r.more);
+                        if (r.more) {
+                            btn.innerHTML = spin + 'Counting… ' + fm_num(r.items) + ' items · Stop';
+                            setTimeout(function() {
+                                if (btn.fmRun === run) step(false);
+                            }, r.busy ? 2000 : 30);
+                            return;
+                        }
+                        btn.fmRun = 0;
+                        btn.innerHTML = '<i class="fa fa-refresh" aria-hidden="true"></i> Recalculate folder sizes';
+                        btn.setAttribute('data-fresh', '1');
+                        btn.title = 'Count again';
+                        toast(r.cached != null ? 'Folder sizes from a count ' + fm_age(r.cached) : 'Folder sizes counted in ' + fm_secs(r.seconds));
+                    }, function(msg) {
+                        if (btn.fmRun !== run) return;
+                        btn.fmRun = 0;
+                        btn.innerHTML = '<i class="fa fa-play" aria-hidden="true"></i> Continue folder sizes';
+                        btn.setAttribute('data-fresh', '0');
+                        toast(fm_esc(msg), 'error');
+                    });
+                };
+                step(true);
             }
 
             function fm_copy_row(link) {
