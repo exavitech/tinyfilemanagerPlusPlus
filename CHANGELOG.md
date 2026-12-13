@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.0.14 — Security: names with a slash got past the hidden-item check
+
+Security
+- **Critical:** several actions removed `/` from a name (`a/settings.php` → `asettings.php`, or `settings/.php` → `settings.php`) *after* the hidden-items check had looked at the original name. So any signed-in user whose folder contained the app's folder, which is the default on a fresh install, could:
+  - download `settings.php` with every password hash (read-only accounts too);
+  - overwrite it through the editor's save with PHP code, which then runs with the web server's rights;
+  - rename, delete or chmod it, or copy it into a visible folder.
+
+  The same trick reached every hidden item. The check now looks at every form of the name that a handler may use (`fm_name_forms()`). Saving, downloading and copying/moving also check the file itself again.
+- Change password: wrong current passwords now count toward the failed sign-in limit, so a session left open can't be used to guess the password.
+- Pages send `X-Frame-Options: SAMEORIGIN`, so other sites can't show them in a frame. They also send `Referrer-Policy: same-origin`, so folder paths in the address are no longer passed to the CDNs the pages load from.
+
+Fixes
+- Duplicating a file without an extension (`Makefile`) no longer adds a trailing dot to the copy's name.
+
 ## 1.0.13 — Sign-in limit, setup code, folders with hidden items
 
 Security

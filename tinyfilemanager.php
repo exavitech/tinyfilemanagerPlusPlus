@@ -3,7 +3,7 @@
 $CONFIG = '{"lang":"en","error_reporting":false,"show_hidden":true,"hide_Cols":false,"theme":"light"}';
 
 /**
- * Tiny File Manager++ 1.0.13
+ * Tiny File Manager++ 1.0.14
  * A fork of H3K ~ Tiny File Manager V2.6 by CCP Programmers
  * @github https://github.com/prasathmani/tinyfilemanager (original)
  * @github https://github.com/exavitech/tinyfilemanagerPlusPlus (this fork)
@@ -12,7 +12,7 @@ $CONFIG = '{"lang":"en","error_reporting":false,"show_hidden":true,"hide_Cols":f
  */
 
 // version
-define('VERSION', '1.0.13');
+define('VERSION', '1.0.14');
 
 // Hardened hosts list functions in disable_functions. Since PHP 8 a disabled function doesn't exist, so calling it
 // is a fatal error (an @ doesn't help) and the whole app would stop. These stand-ins return what the real function
@@ -698,6 +698,12 @@ if (defined('FM_EMBED')) {
     set_error_handler('session_error_handling_function');
     session_start();
     restore_error_handler();
+    // no other site may show these pages in a frame (clickjacking); addresses (?p=/path/…) are not passed on to the
+    // CDNs the pages load from, or to sites a link opens
+    if (!headers_sent()) {
+        header('X-Frame-Options: SAMEORIGIN');
+        header('Referrer-Policy: same-origin');
+    }
 }
 
 //Generating CSRF Token
@@ -965,8 +971,8 @@ if (!$fm_settings_req) {
     }
     foreach ($in_folder as $n) {
         if (!is_string($n)) continue;
-        foreach (array_unique(array($n, urldecode($n))) as $v) {
-            if (fm_path_hidden(FM_PATH . '/' . fm_clean_path($v))) $hidden_hit = true;
+        foreach (fm_name_forms($n) as $v) {
+            if (fm_path_hidden(FM_PATH . '/' . $v)) $hidden_hit = true;
         }
     }
     foreach ($from_root as $n) {
@@ -986,7 +992,7 @@ if (!$fm_settings_req) {
         if (isset($_REQUEST['fullpath']) && is_string($_REQUEST['fullpath'])) $names[] = $_REQUEST['fullpath']; // upload into subfolders
         $check = array(FM_PATH);
         foreach ($names as $n) {
-            if (is_string($n)) foreach (array_unique(array($n, urldecode($n))) as $v) $check[] = FM_PATH . '/' . fm_clean_path($v);
+            if (is_string($n)) foreach (fm_name_forms($n) as $v) $check[] = FM_PATH . '/' . $v;
         }
         foreach ($from_root as $n) {
             if (is_string($n)) foreach (array_unique(array($n, urldecode($n))) as $v) $check[] = fm_clean_path($v);
@@ -1281,6 +1287,11 @@ if ((isset($_SESSION[FM_SESSION_ID]['logged'], $auth_users[$_SESSION[FM_SESSION_
             fm_errlog('action', 'Not saved: the file is no longer there', FM_PATH . '/' . $file, 'error');
             header("HTTP/1.1 409 Conflict");
             die('That file is no longer here. It may have been moved, renamed or deleted. Copy your changes before closing the editor.');
+        }
+        // second line of defence behind the request guard: never the app's own files or hidden items
+        if (($save_problem = fm_write_problem(FM_PATH . '/' . $file)) !== '') {
+            header('HTTP/1.1 403 Forbidden');
+            die($save_problem);
         }
         header('X-XSS-Protection:0');
         $file_path = $path . '/' . $file;
@@ -1634,7 +1645,7 @@ if (isset($_GET['copy'], $_GET['finish']) && !FM_READONLY) {
             $msg_from = trim(FM_PATH . '/' . basename($from), '/');
             $fn_parts = pathinfo($from);
             $extension_suffix = '';
-            if (!is_dir($from)) {
+            if (!is_dir($from) && isset($fn_parts['extension'])) { // "Makefile" has none: no trailing dot
                 $extension_suffix = '.' . $fn_parts['extension'];
             }
             //Create new name for duplicate
@@ -1832,8 +1843,8 @@ if (isset($_GET['dl'], $_POST['token'])) {
         $path .= '/' . FM_PATH;
     }
 
-    // Check if the file exists and is valid
-    if ($dl != '' && is_file($path . '/' . $dl)) {
+    // Check if the file exists and is valid (and is not hidden or one of the app's own files)
+    if ($dl != '' && is_file($path . '/' . $dl) && !fm_path_hidden(FM_PATH . '/' . $dl)) {
         // Close the session to prevent session locking
         if (session_status() === PHP_SESSION_ACTIVE) {
             session_write_close();
@@ -2049,8 +2060,14 @@ if (isset($_POST['change_password'], $_POST['token']) && FM_USE_AUTH && isset($_
         fm_set_msg('This page had expired, so the password was not changed. Please try again.', 'error');
         fm_redirect($back);
     }
+    // the same limit as the sign-in form: a borrowed session must not be a way to guess the password
+    if (($pwd_wait = fm_signin_guard($pwd_user)) > 0) {
+        fm_set_msg(fm_signin_wait_text($pwd_wait), 'error', false);
+        fm_redirect($back);
+    }
     if (!isset($auth_users[$pwd_user]) || !password_verify($current, $auth_users[$pwd_user])) {
         sleep(1); // same brake as the sign-in form against guessing
+        fm_signin_guard($pwd_user, false);
         fm_set_msg('The current password is wrong, so nothing was changed.', 'error');
         fm_redirect($back);
     }
@@ -6445,6 +6462,9 @@ function fm_place_item($from, $dest_dir, $dest_rel, $move, $conflict)
     if (!file_exists($from) && !is_link($from)) {
         return array('status' => 'failed', 'name' => $name, 'why' => 'it is no longer there');
     }
+    if (!fm_walk_keep($from)) {
+        return array('status' => 'kept', 'name' => $name, 'why' => fm_own_file($from) ? 'own' : 'hidden');
+    }
     if (is_dir($from) && !is_link($from) && strpos(rtrim($dest_dir, '/') . '/', $from . '/') === 0) {
         return array('status' => 'failed', 'name' => $name, 'why' => 'a folder can\'t go inside itself');
     }
@@ -7259,6 +7279,26 @@ function fm_is_exclude_items($name, $path)
         }
     }
     return true;
+}
+
+/**
+ * Every name a handler may turn a request parameter into: as sent and URL-decoded, each cleaned, with its slashes
+ * removed (view, dl, del, rename, chmod, unzip, save do that) and as its last part (copy/move do that). The request
+ * guard checks all of them: checking "a/settings.php" while the handler opened "asettings.php" or "settings.php"
+ * let hidden items and settings.php through.
+ */
+function fm_name_forms($n)
+{
+    $out = array();
+    foreach (array_unique(array((string) $n, urldecode((string) $n))) as $v) {
+        $c = fm_clean_path($v);
+        $out[] = $c;
+        $out[] = str_replace('/', '', $c);
+        $out[] = basename($c);
+        $out[] = fm_clean_path(strip_tags($v)); // new names: create and rename strip tags first
+        $out[] = str_replace('/', '', fm_clean_path(strip_tags($v)));
+    }
+    return array_values(array_unique($out));
 }
 
 /**
