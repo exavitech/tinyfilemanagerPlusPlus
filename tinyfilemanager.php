@@ -3,7 +3,7 @@
 $CONFIG = '{"lang":"en","error_reporting":false,"show_hidden":true,"hide_Cols":false,"theme":"light"}';
 
 /**
- * Tiny File Manager++ 1.0.15
+ * Tiny File Manager++ 1.0.16
  * A fork of H3K ~ Tiny File Manager V2.6 by CCP Programmers
  * @github https://github.com/prasathmani/tinyfilemanager (original)
  * @github https://github.com/exavitech/tinyfilemanagerPlusPlus (this fork)
@@ -12,7 +12,7 @@ $CONFIG = '{"lang":"en","error_reporting":false,"show_hidden":true,"hide_Cols":f
  */
 
 // version
-define('VERSION', '1.0.15');
+define('VERSION', '1.0.16');
 
 // Hardened hosts list functions in disable_functions. Since PHP 8 a disabled function doesn't exist, so calling it
 // is a fatal error (an @ doesn't help) and the whole app would stop. These stand-ins return what the real function
@@ -7704,7 +7704,7 @@ function fm_walk_new($tops, $base_rel, $split)
             fm_walk_visit($w, $abs, $name, ($isdir ? 'd:' : 'f:') . $name, $rel, true);
             if ($isdir && isset($w['buckets']['d:' . $name])) {
                 $w['r']['folders']++;
-                $w['buckets']['d:' . $name]['folders']++;
+                $w['buckets']['d:' . $name][3]++;
             }
         }
     }

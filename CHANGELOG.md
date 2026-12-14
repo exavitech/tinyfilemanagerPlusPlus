@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.16 — Properties: folder counts of a selection
+
+Fixed
+- Properties for several ticked items that included a folder logged a PHP warning (`Undefined array key "folders"`) in the error log. Each selected folder's line in the breakdown also showed one folder too few, because the folder itself was not counted. The total was right.
+
 ## 1.0.15 — Properties and folder sizes
 
 New
