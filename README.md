@@ -57,7 +57,7 @@ Drop `tinyfilemanager.php` on a PHP server, open it, create the admin account an
 ## Requirements
 
 - PHP **7.2 or newer** (tested on 8.2 and 8.3) with the `session` and `json` extensions.
-- Recommended: `zip` (zip archives and the zip download), `phar` (tar), `curl` (upload from URL, updates), `mbstring`, `fileinfo`, `posix`. **Setup check** lists what is missing and how to install it.
+- Recommended: `zip` (zip archives and the zip download), `zlib` (.tar.gz), `curl` (upload from URL, updates), `mbstring`, `fileinfo`, `posix`. **Setup check** lists what is missing and how to install it.
 - Works on hardened hosts: functions listed in `disable_functions` switch off only the feature that needs them.
 - Server tools only: a Linux server; the full view needs `shell_exec`. Viewing cron files, logs and switching jobs needs the PHP user to have the rights for them.
 

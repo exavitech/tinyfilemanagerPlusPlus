@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.0.20 — Extracting tar archives: hard links, "." archives, empty folders
+
+Fixed
+- **Hard links in a .tar were extracted as empty files, without a warning.** They now get the content of the file they belong to. If you extracted tars that contain hard links with an earlier version, extract them again.
+- Archives of a folder's inside (`tar -czf backup.tar.gz .`) can be extracted. Before, they were reported as damaged.
+- Empty folders in a .tar are created (first fixed in 1.0.19, which was not released).
+- Archives whose names start with `./` show their files in the preview, and the check for enough free disk space works for them.
+
+Changed
+- The app reads .tar and .tar.gz itself (old, ustar, GNU and pax formats) instead of using PHP's PharData, which caused all of the above. The `phar` extension is now only needed to make a .tar without JavaScript or on 32-bit PHP.
+- Symbolic links in a .tar are left out, and the message counts them. Before, they silently became empty files.
+- Damaged or cut-off archives are refused as a whole. Names with `..` and entries that lead through a link are never written.
+- bzip2-compressed .tar files need PHP's `bz2` extension, as before.
+
 ## 1.0.18 — Tar and Download in steps, with progress
 
 New

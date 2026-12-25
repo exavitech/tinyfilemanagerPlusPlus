@@ -3,7 +3,7 @@
 $CONFIG = '{"lang":"en","error_reporting":false,"show_hidden":true,"hide_Cols":false,"theme":"light"}';
 
 /**
- * Tiny File Manager++ 1.0.18
+ * Tiny File Manager++ 1.0.20
  * A fork of H3K ~ Tiny File Manager V2.6 by CCP Programmers
  * @github https://github.com/prasathmani/tinyfilemanager (original)
  * @github https://github.com/exavitech/tinyfilemanagerPlusPlus (this fork)
@@ -12,7 +12,7 @@ $CONFIG = '{"lang":"en","error_reporting":false,"show_hidden":true,"hide_Cols":f
  */
 
 // version
-define('VERSION', '1.0.18');
+define('VERSION', '1.0.20');
 
 // Hardened hosts list functions in disable_functions. Since PHP 8 a disabled function doesn't exist, so calling it
 // is a fatal error (an @ doesn't help) and the whole app would stop. These stand-ins return what the real function
@@ -2415,8 +2415,8 @@ if (isset($_POST['unzip'], $_POST['token']) && !FM_READONLY) {
         $isValid = true;
     }
 
-    if (($ext == "zip" && !class_exists('ZipArchive')) || ($ext == "tar" && !class_exists('PharData'))) {
-        fm_set_msg('Archives can\'t be opened on this server: the PHP zip or phar extension is missing.', 'error');
+    if ($ext == "zip" && !class_exists('ZipArchive')) {
+        fm_set_msg('ZIP archives can\'t be opened on this server: the PHP zip extension is missing.', 'error');
         $FM_PATH = FM_PATH;
         fm_redirect(FM_SELF_URL . '?p=' . urlencode($FM_PATH));
     }
@@ -2456,15 +2456,11 @@ if (isset($_POST['unzip'], $_POST['token']) && !FM_READONLY) {
                 $zipper = new FM_Zipper();
                 $res = $zipper->unzip($zip_path, $unpack_tmp);
             } elseif ($ext == "tar") {
-                try {
-                    $gzipper = new PharData($zip_path);
-                    $res = (bool) @$gzipper->extractTo($unpack_tmp, null, true);
-                } catch (Exception $e) {
-                    $res = false;
-                }
+                list($res, $not_unpacked) = fm_tar_unpack($zip_path, $unpack_tmp);
             }
             if ($res) {
                 list($placed, $left_out) = fm_unpack_place($unpack_tmp, $path, $where);
+                if ($ext == "tar") $left_out += $not_unpacked;
             }
             fm_rdelete($unpack_tmp);
         }
@@ -8177,12 +8173,196 @@ function fm_archive_size($file, $ext)
             }
             $z->close();
         } else {
-            foreach (new RecursiveIteratorIterator(new PharData($file)) as $f) $sum += $f->getSize();
+            $ok = fm_tar_read($file, function ($e) use (&$sum) {
+                $sum += $e['size'];
+                return true;
+            });
+            if (!$ok) return false;
         }
     } catch (Exception $e) {
         return false;
     }
     return $sum;
+}
+
+/**
+ * Go through a .tar, plain or compressed with gzip or bzip2: $visit($entry, $copy) for each entry, in order; return false from it to stop.
+ * $entry: name (as stored), type ('f' file, 'd' folder, 'h' hard link, 'l' symbolic link, '?' anything else),
+ * size, mode, link. $copy($handle) writes the entry's data to an open file. Returns true when the whole archive was
+ * read, false when it is damaged, cut short, or $visit stopped.
+ *
+ * Not PharData: it refuses archives of a folder's inside ("tar -czf x.tar.gz ."), lists nothing for names that start
+ * with "./", loses empty folders, and unpacks hard links as empty files. Knows the old, ustar, GNU and pax formats.
+ */
+function fm_tar_read($file, $visit)
+{
+    $magic = (string) @file_get_contents($file, false, null, 0, 3);
+    $gz = strncmp($magic, "\x1f\x8b", 2) === 0;
+    $bz = $magic === 'BZh';
+    if (($gz && !function_exists('gzopen')) || ($bz && !function_exists('bzopen'))) return false;
+    $h = $gz ? @gzopen($file, 'rb') : ($bz ? @bzopen($file, 'r') : @fopen($file, 'rb'));
+    if (!$h) return false;
+    $at = 0; // only ever forwards: going back would unpack a compressed archive from its start again
+    $read = function ($n) use ($h, $gz, $bz, &$at) {
+        $d = '';
+        while (strlen($d) < $n) {
+            $want = $n - strlen($d);
+            $part = $gz ? @gzread($h, $want) : ($bz ? @bzread($h, min(8192, $want)) : @fread($h, $want));
+            if (!is_string($part) || $part === '') break;
+            $d .= $part;
+        }
+        $at += strlen($d);
+        return $d;
+    };
+    $seek = function ($p) use ($h, $bz, $gz, &$at, $read) {
+        if ($p < $at) return false;
+        if ($bz) {
+            while ($at < $p && $read(min(524288, $p - $at)) !== '');
+            return true;
+        }
+        if ($p > $at && ($gz ? @gzseek($h, $p) : @fseek($h, $p)) !== 0) return false;
+        $at = $p;
+        return true;
+    };
+    $str = function ($b, $from, $len) {
+        $s = substr($b, $from, $len);
+        return substr($s, 0, strcspn($s, "\0"));
+    };
+    $ok = false;
+    $pos = 0;
+    $ext = array(); // what a long-name or pax entry says about the next one
+    while ($seek($pos)) {
+        $b = $read(512);
+        if ($b === '' && $pos > 0 && !$ext) $ok = true; // some programs leave out the empty blocks at the end
+        if (strlen($b) !== 512) break;
+        if (trim($b, "\0") === '') {
+            $ok = !$ext;
+            break;
+        }
+        $sum = array_sum(unpack('C*', substr($b, 0, 148) . '        ' . substr($b, 156)));
+        if ($sum !== (int) octdec(preg_replace('/[^0-7]/', '', $str($b, 148, 8)))) break;
+        // size: octal, or binary when the first bit is set (over 8 GB)
+        if (ord($b[124]) & 0x80) {
+            $size = 0;
+            for ($i = 128; $i < 136; $i++) $size = $size * 256 + ord($b[$i]);
+        } else {
+            $size = octdec(preg_replace('/[^0-7]/', '', $str($b, 124, 12)));
+        }
+        $t = $b[156];
+        $extra = strpos('LKxg', $t) !== false;
+        if (!$extra && isset($ext['size']) && ctype_digit($ext['size'])) $size = $ext['size'] + 0;
+        if (in_array($t, array('1', '2', '3', '4', '5', '6'), true)) $size = 0; // no data follows these
+        $data_at = $pos + 512;
+        $next = $data_at + ceil($size / 512) * 512;
+        if ($next > PHP_INT_MAX / 2) break;
+        $pos = (int) $next;
+        $size = (int) $size;
+        if ($extra) {
+            if ($size > 1048576) break;
+            $data = $size ? $read($size) : '';
+            if (strlen($data) < $size) break;
+            if ($t === 'L') {
+                $ext['path'] = rtrim($data, "\0");
+            } elseif ($t === 'K') {
+                $ext['linkpath'] = rtrim($data, "\0");
+            } elseif ($t === 'x') {
+                // records "<length> key=value\n"
+                for ($i = 0; preg_match('/\G(\d{1,7}) ([^=]+)=/', $data, $m, 0, $i) && (int) $m[1] > strlen($m[0]); $i += (int) $m[1]) {
+                    $ext[$m[2]] = substr($data, $i + strlen($m[0]), (int) $m[1] - strlen($m[0]) - 1);
+                }
+            }
+            continue;
+        }
+        $name = $str($b, 0, 100);
+        $pre = substr($b, 257, 6) === "ustar\0" ? $str($b, 345, 155) : '';
+        if ($pre !== '') $name = $pre . '/' . $name;
+        if (isset($ext['path'])) $name = $ext['path'];
+        $types = array('0' => 'f', "\0" => 'f', '7' => 'f', '1' => 'h', '2' => 'l', '5' => 'd');
+        $type = isset($types[$t]) ? $types[$t] : '?';
+        if ($type === 'f' && substr($name, -1) === '/') $type = 'd'; // the oldest format has no type for folders
+        foreach ($ext as $k => $v) {
+            if (strpos($k, 'GNU.sparse.') === 0) $type = '?'; // holes stored apart: its data isn't the file as it was
+        }
+        $e = array('name' => $name, 'type' => $type, 'size' => $size, 'mode' => (int) octdec(preg_replace('/[^0-7]/', '', $str($b, 100, 8))) & 0777,
+            'link' => isset($ext['linkpath']) ? $ext['linkpath'] : $str($b, 157, 100));
+        $ext = array();
+        $go = $visit($e, function ($out) use ($read, $seek, $data_at, $size) {
+            if (!$seek($data_at)) return false;
+            for ($left = $size; $left > 0; $left -= strlen($d)) {
+                $d = $read(min(524288, $left));
+                if ($d === '' || @fwrite($out, $d) !== strlen($d)) return false;
+            }
+            return true;
+        });
+        if ($go === false) break;
+        // not copied: is all of its data there?
+        if ($size > 0 && $at < $data_at + $size && (!$seek($data_at + $size - 1) || strlen($read(1)) !== 1)) break;
+    }
+    $gz ? gzclose($h) : ($bz ? bzclose($h) : fclose($h));
+    return $ok;
+}
+
+/**
+ * Unpack a .tar (or .tar.gz) into the empty private folder $dir. The names are untrusted: nothing with "..", and no link
+ * is ever created, so nothing can lead outside. Hard links become copies of the file they belong to; symbolic links,
+ * devices and the like are left out. Returns array(done, number left out).
+ */
+function fm_tar_unpack($file, $dir)
+{
+    $left = 0;
+    $parts = function ($name) {
+        $p = array_values(array_diff(explode('/', $name), array('', '.')));
+        return in_array('..', $p, true) || strpos($name, "\0") !== false ? null : $p;
+    };
+    // true, false when it can't be created, or null when a file is in the way
+    $folder = function ($p) use ($dir) {
+        $d = $dir;
+        foreach ($p as $n) {
+            $d .= '/' . $n;
+            if (is_dir($d)) continue;
+            if (file_exists($d)) return null;
+            if (!@mkdir($d, 0777)) return false;
+        }
+        return true;
+    };
+    $ok = fm_tar_read($file, function ($e, $copy) use ($dir, &$left, $parts, $folder) {
+        $p = $parts($e['name']);
+        if ($p === array()) return true; // the folder itself ("./")
+        if ($p === null || $e['type'] === 'l' || $e['type'] === '?') {
+            $left++;
+            return true;
+        }
+        $made = $folder($e['type'] === 'd' ? $p : array_slice($p, 0, -1));
+        if ($made === false) return false;
+        $to = $dir . '/' . implode('/', $p);
+        if ($made === null || ($e['type'] !== 'd' && is_dir($to))) {
+            $left++;
+            return true;
+        }
+        if ($e['type'] === 'd') return true;
+        if ($e['type'] === 'h') {
+            $from = $parts($e['link']);
+            $from = $from ? $dir . '/' . implode('/', $from) : '';
+            if ($from === $to) return true;
+            if ($from === '' || !is_file($from)) {
+                $left++;
+                return true;
+            }
+            // (stream_copy, not copy(): a full disk must show)
+            $in = @fopen($from, 'rb');
+            $copy = function ($out) use ($in, $from) {
+                return $in && stream_copy_to_stream($in, $out) === filesize($from);
+            };
+        }
+        if (file_exists($to)) @unlink($to); // twice in the archive: the later one counts
+        $out = @fopen($to, 'x');
+        $done = $out && $copy($out);
+        if ($out) $done = @fclose($out) && $done;
+        if (!$done) return false;
+        @chmod($to, $e['mode']);
+        return true;
+    });
+    return array($ok, $left);
 }
 
 /**
@@ -8374,27 +8554,14 @@ function fm_get_zip_info($path, $ext)
             $arch->close();
             return $filenames;
         }
-    } elseif ($ext == 'tar' && class_exists('PharData')) {
-        try {
-            $archive = new PharData($path);
-            $filenames = array();
-            // files only; the folders they sit in show in their names
-            foreach (new RecursiveIteratorIterator($archive) as $file) {
-                // the part after the archive's own name (the path before it may be spelled differently, e.g. with "//")
-                $inner = $file->getPathName();
-                $marker = basename($path) . '/';
-                $zip_name = ($pos = strrpos($inner, $marker)) !== false ? substr($inner, $pos + strlen($marker)) : basename($inner);
-                $filenames[] = array(
-                    'name' => $zip_name,
-                    'filesize' => $file->getSize(),
-                    'compressed_size' => $file->getCompressedSize(),
-                    'folder' => false
-                );
-            }
-            return $filenames;
-        } catch (Exception $e) {
-            return false;
-        }
+    } elseif ($ext == 'tar') {
+        $filenames = array();
+        // files only; the folders they sit in show in their names
+        $ok = fm_tar_read($path, function ($e) use (&$filenames) {
+            if ($e['type'] !== 'd') $filenames[] = array('name' => preg_replace('#^(\./+)+#', '', $e['name']), 'filesize' => $e['size'], 'compressed_size' => $e['size'], 'folder' => false);
+            return true;
+        });
+        return $ok ? $filenames : false;
     }
     return false;
 }
@@ -9094,7 +9261,7 @@ function fm_setup_checks()
         'session' => array('fail', 'Sign-in', 'Without sessions nobody can sign in.'),
         'json' => array('fail', 'Settings, uploads and every dialog', 'The app exchanges all its data as JSON.'),
         'zip' => array('warn', 'Zip download, Zip archives and Extract', 'Downloading several items, making .zip files and unpacking them are switched off.'),
-        'phar' => array('warn', 'Tar archives', '.tar archives can\'t be made or unpacked.'),
+        'phar' => array('info', 'Tar without JavaScript', 'Only used to make a .tar when the browser runs no JavaScript or PHP is 32-bit; everything else about .tar works without it.'),
         'curl' => array('warn', fm_update_can_fetch() !== '' ? 'Upload from URL' : 'Upload from URL and updates', fm_update_can_fetch() !== '' ? 'Uploading from a web address can\'t work (updates use PHP\'s own HTTPS instead).' : 'Uploading from a web address and Check for updates can\'t work.'),
         'mbstring' => array('warn', 'Non-English file names', 'Names with accents or non-Latin letters may be cut or shown wrongly.'),
         'fileinfo' => array('warn', 'File types', 'File types are guessed from the extension only; previews may pick the wrong viewer.'),
