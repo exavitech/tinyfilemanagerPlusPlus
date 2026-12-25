@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.0.17 — ZIP of big folders in steps, with progress
+
+New
+- **Zip** packs in steps of about 3 s and shows a progress bar: percentage, files and size done, the current file and the time left. Before, the whole archive was made in one request, so a big folder ended in "504 Gateway Time-out" (web servers often stop waiting after 60 s) or at PHP's own time limit, and left an unfinished file behind.
+  - A step can end in the middle of a file, so one very large file is no problem either. Archives over 4 GB or with more than 65,535 entries work (ZIP64).
+  - **Cancel**, or leaving the page, stops the work and removes the unfinished archive. If the connection is lost, the page tries again by itself, then offers **Try again**, and carries on from the last saved step.
+  - Items that disappear or can't be read meanwhile are left out, and the message at the end says how many.
+  - Files that are already compressed (photos, videos, archives, Office documents) are stored as they are, which is much faster. File permissions are kept in the archive.
+  - If more items are ticked than PHP accepts in one form (`max_input_vars`), Zip says so instead of making an archive with items missing.
+- The state of a ZIP in progress is kept in `.tfmpp-zip-*.php` next to settings.php (or in the temp folder): owner-only, answers 404 over the web, hidden like the app's other files. Abandoned ones are removed when the next ZIP is started, after an hour.
+
+Good to know
+- **Tar** and **Download** (several items as one zip) still work in one request, so the time limits still apply to them. For a big folder, make a ZIP first and download that.
+- Needs 64-bit PHP and JavaScript. Without them, Zip works in one request as before.
+
 ## 1.0.16 — Properties: folder counts of a selection
 
 Fixed

@@ -11,6 +11,7 @@ Drop `tinyfilemanager.php` on a PHP server, open it, create the admin account an
 **Interface**
 - New light and dark theme, coloured icons and a compact layout that fits on one screen.
 - **Download** several files and folders as one zip, with a "Preparing download…" spinner.
+- **Zip** big folders without running into time limits: packed in short steps, with a progress bar and Cancel.
 - Copy / move with a folder picker, styled dialogs, a better file view and editor page.
 - **Properties** for any file, folder or selection: type, exact size and space on disk, dates, permissions, owner, inode and links; checksums, image size, text encoding and archive contents. For folders, the full size of everything inside, with the biggest subfolders, the largest files and a breakdown by file type. Big folders are counted in steps that carry on by themselves, with Stop and Continue. Results are remembered for 30 minutes and fill the Size column in the list.
 - Name clashes when copying or moving: **Skip**, **Overwrite** (folders are merged) or **Keep both**, for everything or per item. The dialog checks the destination first, and the result names every item that was skipped, renamed or refused.
