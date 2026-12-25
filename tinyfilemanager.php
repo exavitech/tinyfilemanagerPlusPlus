@@ -3,7 +3,7 @@
 $CONFIG = '{"lang":"en","error_reporting":false,"show_hidden":true,"hide_Cols":false,"theme":"light"}';
 
 /**
- * Tiny File Manager++ 1.0.17
+ * Tiny File Manager++ 1.0.18
  * A fork of H3K ~ Tiny File Manager V2.6 by CCP Programmers
  * @github https://github.com/prasathmani/tinyfilemanager (original)
  * @github https://github.com/exavitech/tinyfilemanagerPlusPlus (this fork)
@@ -12,7 +12,7 @@ $CONFIG = '{"lang":"en","error_reporting":false,"show_hidden":true,"hide_Cols":f
  */
 
 // version
-define('VERSION', '1.0.17');
+define('VERSION', '1.0.18');
 
 // Hardened hosts list functions in disable_functions. Since PHP 8 a disabled function doesn't exist, so calling it
 // is a fatal error (an @ doesn't help) and the whole app would stop. These stand-ins return what the real function
@@ -202,7 +202,7 @@ function fm_own_file($path)
     if (strpos($p, dirname($self) . '/.' . basename($self) . '.update-') === 0) return true; // a half-written update
     if (strpos(basename($p), '.tfmpp-tmp-') === 0) return true; // a file being saved or an archive being built
     if (dirname($p) === $sdir && fnmatch('.tfmpp-walk-*.php', basename($p))) return true; // a folder size count kept between steps
-    if (fnmatch('.tfmpp-zip-*.php', basename($p))) return true; // a ZIP being made in steps (here or in the temp folder)
+    if (fnmatch('.tfmpp-zip-*.php', basename($p))) return true; // an archive being made in steps (here or in the temp folder)
     return false;
 }
 
@@ -1123,18 +1123,20 @@ if ((isset($_SESSION[FM_SESSION_ID]['logged'], $auth_users[$_SESSION[FM_SESSION_
         exit;
     }
 
-    // Make a ZIP of the ticked items in short steps: op start (file[] = names in the open folder, checked by the request
+    // Pack the ticked items in short steps: op start (kind = zip, tar or download; file[] = names in the open folder, checked by the request
     // guard above; count = how many were sent), then step until 'more' is false, or cancel
     if (isset($_POST['type']) && $_POST['type'] === 'zip') {
         header('Content-Type: application/json; charset=utf-8');
-        if (FM_READONLY) {
+        $op = isset($_POST['op']) ? (string) $_POST['op'] : '';
+        $kind = isset($_POST['kind']) && in_array($_POST['kind'], array('tar', 'download'), true) ? $_POST['kind'] : 'zip';
+        // read-only accounts may download, but not make archives here (a job knows its kind, so steps are checked there)
+        if (FM_READONLY && $op === 'start' && $kind !== 'download') {
             echo json_encode(array('ok' => false, 'message' => 'This account is read-only.'));
             exit;
         }
         $owner = isset($_SESSION[FM_SESSION_ID]['logged']) ? (string) $_SESSION[FM_SESSION_ID]['logged'] : '';
         session_write_close(); // don't block the user's other tabs
         @set_time_limit(90);
-        $op = isset($_POST['op']) ? (string) $_POST['op'] : '';
         $id = isset($_POST['id']) && is_string($_POST['id']) ? $_POST['id'] : '';
         if ($op === 'cancel') {
             echo json_encode(array('ok' => true, 'found' => fm_zip_cancel($id, $owner)));
@@ -1151,18 +1153,18 @@ if ((isset($_SESSION[FM_SESSION_ID]['logged'], $auth_users[$_SESSION[FM_SESSION_
             $names = array_map('strval', array_values($names));
             if (count($posted) !== (isset($_POST['count']) ? (int) $_POST['count'] : 0)) {
                 // PHP drops form fields over max_input_vars without a word: never make an archive with items missing
-                $res = array('ok' => false, 'message' => 'Too many items are ticked for this server\'s PHP settings (max_input_vars). Tick fewer, or zip the folder that holds them.');
+                $res = array('ok' => false, 'message' => 'Too many items are ticked for this server\'s PHP settings (max_input_vars). Tick fewer, or tick the folder that holds them.');
             } elseif (count($names) !== count($posted)) {
                 $res = array('ok' => false, 'message' => 'Some of the ticked items are no longer here. Reload the page and try again.');
             } else {
-                list($id, $err) = fm_zip_start($dir, $names, $owner);
+                list($id, $err) = fm_zip_start($dir, $names, $owner, $kind === 'tar' ? 'tar' : 'zip', $kind === 'download');
                 $res = $err !== '' ? array('ok' => false, 'message' => $err) : fm_zip_step($id, $owner, 1) + array('id' => $id);
             }
         } else {
             $res = fm_zip_step($id, $owner, 3);
         }
-        if (!$res['ok'] && empty($res['gone'])) fm_errlog('action', 'ZIP: ' . $res['message']);
-        if ($res['ok'] && !$res['more']) {
+        if (!$res['ok'] && empty($res['gone'])) fm_errlog('action', 'Archive: ' . $res['message']);
+        if ($res['ok'] && !$res['more'] && !$res['ready']) {
             // the page reloads now and shows this
             @session_start();
             $msg = sprintf('Created archive <b>%s</b> with %d %s.', fm_enc($res['name']), $res['tops'], $res['tops'] == 1 ? 'item' : 'items');
@@ -2210,7 +2212,26 @@ if (isset($_POST['change_password'], $_POST['token']) && FM_USE_AUTH && isset($_
     fm_redirect(FM_SELF_URL . '?p=' . urlencode(FM_PATH));
 }
 
-// Download selected files and folders as one temporary zip
+// Fetch a download that was packed in steps (ajax "zip", kind download); its temporary file is removed once sent
+if (isset($_POST['archive_get'], $_POST['token'])) {
+    $tmp = '';
+    if (verifyToken($_POST['token'])) {
+        $tmp = fm_zip_take($_POST['archive_get'], isset($_SESSION[FM_SESSION_ID]['logged']) ? (string) $_SESSION[FM_SESSION_ID]['logged'] : '');
+    }
+    if ($tmp === '') {
+        fm_set_msg('That download is no longer there. Please start it again.', 'error');
+        fm_redirect(FM_SELF_URL . '?p=' . urlencode(FM_PATH));
+    }
+    register_shutdown_function(function () use ($tmp) {
+        @unlink($tmp);
+    });
+    session_write_close(); // other tabs keep working while it is sent
+    @set_time_limit(0);
+    fm_download_file($tmp, 'download_' . date('Ymd_His') . '.zip', 1024);
+    exit;
+}
+
+// Download selected files and folders as one temporary zip (one request: without JavaScript, or on 32-bit PHP)
 if (isset($_POST['group'], $_POST['token'], $_POST['download_zip'])) {
 
     if (!verifyToken($_POST['token'])) {
@@ -9121,7 +9142,7 @@ function fm_setup_checks()
     $met = (int) ini_get('max_execution_time');
     if (in_array('set_time_limit', $disabled, true) && $met > 0 && $met < 120) {
         list($w, $cm) = fm_setup_ini_fix($p, array('max_execution_time' => '300'));
-        $add($g, 'Time limit', 'warn', $met . ' s (set_time_limit disabled)', 'Copying, searching or packing (TAR, Download) big folders stops after ' . $met . ' seconds.', $w, $cm);
+        $add($g, 'Time limit', 'warn', $met . ' s (set_time_limit disabled)', 'Copying or searching big folders stops after ' . $met . ' seconds.', $w, $cm);
     } else {
         $add($g, 'Time limit', 'ok', $met ? $met . ' s' : 'none', in_array('set_time_limit', $disabled, true) ? 'Long tasks have enough time.' : 'Long tasks raise their own limit.');
     }
@@ -12249,18 +12270,19 @@ function fm_download_file($fileLocation, $fileName, $chunkSize  = 1024)
 }
 
 /*
- * ZIP archives in steps. Packing a big folder takes minutes, but a request may not (nginx stops waiting at 60 s, PHP
+ * Archives in steps (Zip, Tar, Download). Packing a big folder takes minutes, but a request may not (nginx stops waiting at 60 s, PHP
  * has its own limit), so the browser asks for one short step after another and shows the progress.
  *
  * ZipArchive can't do that: it writes everything in close(), and adding in batches rewrites the whole archive each
- * time. So the format is written here, only ever appending: list the items, pack them (a step may end inside a file:
+ * time (PharData does too). So the formats are written here, only ever appending: list the items, pack them (a step may end inside a file:
  * the deflate stream is flushed to a whole byte and a new compressor carries on from there), then add the index.
  *
  * A job is ".tfmpp-zip-<id>.php" (state), "….list.php" (items) and "….cd.php" (index) next to settings.php, or in
  * the temp folder when that isn't writable: owner-only, 404 first line, hidden like the app's other files. The
- * archive grows as ".tfmpp-tmp-…" in the open folder and gets its name once complete. The state holds the length of
+ * archive grows as ".tfmpp-tmp-…" in the open folder and gets its name once complete; a download grows in the temp
+ * folder, waits there as phase "ready" and is removed once fetched (fm_zip_take). TAR has no index. The state holds the length of
  * each file, so a step that was killed half-way is cut off and done again. Needs 64-bit PHP (checksums, sizes);
- * without it, and without JavaScript, the page uses the one-request handler (FM_Zipper).
+ * without it, and without JavaScript, the page uses the one-request handlers (FM_Zipper, FM_Zipper_Tar).
  */
 function fm_zip_head_line()
 {
@@ -12321,16 +12343,18 @@ function fm_zip_sweep()
     }
 }
 
-/** Start a job for $names in the folder $dir. Returns array(id, '') or array('', reason) */
-function fm_zip_start($dir, $names, $owner)
+/** Start a job for $names in the folder $dir: $fmt zip or tar; $get = to download, not to keep. Returns array(id, '') or array('', reason) */
+function fm_zip_start($dir, $names, $owner, $fmt = 'zip', $get = false)
 {
     fm_zip_sweep();
     $dir = rtrim($dir, '/');
-    $tmp = fm_tmp_name($dir, 'zip');
+    $tmp = fm_tmp_name($get ? sys_get_temp_dir() : $dir, $fmt);
+    $mask = $get ? @umask(0077) : null; // the temp folder is shared with other users
     $hz = @fopen($tmp, 'x');
-    if (!$hz) return array('', 'The archive can\'t be created: this folder isn\'t writable.');
+    if ($get) @umask($mask);
+    if (!$hz) return array('', $get ? 'The download can\'t be prepared: the server\'s temp folder isn\'t writable.' : 'The archive can\'t be created: this folder isn\'t writable.');
     fclose($hz);
-    $s = array('owner' => $owner, 'root' => FM_ROOT_PATH, 'dir' => $dir, 'tmp' => $tmp, 'tops' => count($names),
+    $s = array('owner' => $owner, 'fmt' => $fmt, 'get' => $get, 'root' => FM_ROOT_PATH, 'dir' => $dir, 'tmp' => $tmp, 'tops' => count($names),
         'base' => (count($names) === 1 ? basename(reset($names)) : 'archive') . '_' . date('ymd_His'),
         'phase' => 'list', 'stack' => array(), 'list' => strlen(fm_zip_head_line()), 'pos' => strlen(fm_zip_head_line()), 'cd' => strlen(fm_zip_head_line()), 'zip' => 0,
         'files' => 0, 'bytes' => 0, 'entries' => 0, 'done' => 0, 'done_bytes' => 0, 'missed' => 0, 'cur' => null, 'at' => '');
@@ -12388,7 +12412,7 @@ function fm_zip_step($id, $owner, $secs)
         return array('ok' => true, 'more' => true, 'busy' => true); // the previous step is still at it
     }
     $s = fm_zip_read($h);
-    if (!$s || $s['owner'] !== $owner || $s['root'] !== FM_ROOT_PATH) {
+    if (!$s || $s['owner'] !== $owner || $s['root'] !== FM_ROOT_PATH || (FM_READONLY && !$s['get'])) {
         fclose($h);
         return $gone;
     }
@@ -12408,6 +12432,7 @@ function fm_zip_step($id, $owner, $secs)
         if ($s['phase'] === 'list') $err = fm_zip_list($s, $f, $deadline);
         if ($err === '' && $s['phase'] === 'pack') $err = fm_zip_pack($s, $f, $deadline);
         if ($err === '' && $s['phase'] === 'end') list($name, $err) = fm_zip_finish($s, $f);
+        // (a download stays as "ready" until it is fetched, so a lost answer can be asked for again)
     }
     foreach (array('zip', 'list', 'cd') as $k) {
         if (!$f[$k]) continue;
@@ -12422,8 +12447,26 @@ function fm_zip_step($id, $owner, $secs)
     if ($err === 'cancelled') return $gone;
     if ($err === 'full') $err = 'The archive could not be written (is the disk full?). Nothing was left behind.';
     if ($err !== '') return array('ok' => false, 'message' => $err);
-    return array('ok' => true, 'more' => $name === '', 'name' => $name, 'phase' => $s['phase'], 'tops' => $s['tops'], 'files' => $s['files'], 'bytes' => $s['bytes'],
+    return array('ok' => true, 'more' => $name === '' && $s['phase'] !== 'ready', 'ready' => $s['phase'] === 'ready', 'name' => $name, 'phase' => $s['phase'], 'tops' => $s['tops'], 'files' => $s['files'], 'bytes' => $s['bytes'],
         'done' => $s['done'], 'done_bytes' => $s['done_bytes'] + ($s['cur'] ? $s['cur']['pos'] : 0), 'size' => $s['zip'], 'missed' => $s['missed'], 'at' => $s['at']);
+}
+
+/** Hand over a finished download: its file, no longer kept as a job; or '' */
+function fm_zip_take($id, $owner)
+{
+    $file = fm_zip_state_file($id);
+    $h = $file === '' ? false : @fopen($file, 'r+');
+    if (!$h) return '';
+    $tmp = '';
+    if (@flock($h, LOCK_EX | LOCK_NB)) {
+        $s = fm_zip_read($h);
+        if ($s && $s['owner'] === $owner && $s['root'] === FM_ROOT_PATH && $s['get'] && $s['phase'] === 'ready' && is_file($s['tmp']) && !is_link($s['tmp'])) {
+            $tmp = $s['tmp'];
+            fm_zip_drop($file, null);
+        }
+    }
+    fclose($h);
+    return $tmp;
 }
 
 /** Time to stop this step? 'cancelled' when the job was called off, 'time' at the deadline, otherwise '' */
@@ -12533,11 +12576,41 @@ function fm_zip_header($e, $index)
     return "PK\x01\x02" . pack('v', 0x300 | $need) . $common . pack('vvvVV', 0, 0, 0, ($e['mode'] << 16) | ($e['mode'] >> 12 === 4 ? 0x10 : 0), $far ? 0xFFFFFFFF : $e['off']) . $e['name'] . $x;
 }
 
+/** The same for TAR: one 512-byte block, with one or more before it when the path is too long for the name fields */
+function fm_tar_header($e)
+{
+    $name = $e['name'];
+    $pre = '';
+    $long = '';
+    if (strlen($name) > 100) {
+        // ustar: up to 155 more bytes in front of a "/"; otherwise the GNU way, an entry of its own for the name
+        $cut = strpos($name, '/', max(0, strlen($name) - 101));
+        if ($cut !== false && $cut > 0 && $cut <= 155 && $cut < strlen($name) - 1) {
+            $pre = substr($name, 0, $cut);
+            $name = substr($name, $cut + 1);
+        } else {
+            $len = strlen($name) + 1;
+            $long = fm_tar_block('././@LongLink', '', 0644, $len, 0, 'L') . str_pad($name, (int) ceil($len / 512) * 512, "\0");
+            $name = substr($name, 0, 100);
+        }
+    }
+    return $long . fm_tar_block($name, $pre, $e['mode'] & 0777, $e['size'], $e['mtime'], $e['mode'] >> 12 === 4 ? '5' : '0');
+}
+
+function fm_tar_block($name, $pre, $mode, $size, $mtime, $type)
+{
+    // 11 octal digits end at 8 GB; above that the size is binary, as GNU tar writes and reads it
+    $size = $size < 8589934592 ? sprintf('%011o', $size) . "\0" : "\x80\0\0\0" . pack('J', $size);
+    $a = pack('a100a8a8a8', $name, sprintf('%07o', $mode), '0000000', '0000000') . $size . sprintf('%011o', max(0, min(8589934591, (int) $mtime))) . "\0";
+    $b = pack('a1a100a6a2a32a32a8a8a155a12', $type, '', "ustar\0", '00', '', '', '0000000', '0000000', $pre, '');
+    return $a . sprintf('%06o', array_sum(unpack('C*', $a . '        ' . $b))) . "\0 " . $b;
+}
+
 function fm_zip_entry($name, $mode, $mtime, $size, $off)
 {
     $t = getdate(max(315619200, min(4354732800, (int) $mtime))); // the format knows 1980 to 2107
     $time = (max(0, $t['year'] - 1980) << 25) | ($t['mon'] << 21) | ($t['mday'] << 16) | ($t['hours'] << 11) | ($t['minutes'] << 5) | ($t['seconds'] >> 1);
-    return array('name' => $name, 'mode' => $mode, 'time' => $time, 'size' => $size, 'off' => $off, 'zip64' => $size >= 4200000000,
+    return array('name' => $name, 'mode' => $mode, 'mtime' => $mtime, 'time' => $time, 'size' => $size, 'off' => $off, 'zip64' => $size >= 4200000000,
         'method' => 0, 'crc' => 0, 'pos' => 0, 'csize' => 0);
 }
 
@@ -12551,6 +12624,11 @@ function fm_zip_pack(&$s, $f, $deadline)
         if (@fwrite($f[$k], $data) !== strlen($data)) return false;
         $s[$k] += strlen($data);
         return true;
+    };
+    $zip = $s['fmt'] === 'zip';
+    $deflate = $deflate && $zip;
+    $head = function ($e) use ($zip) {
+        return $zip ? fm_zip_header($e, false) : fm_tar_header($e);
     };
     fseek($f['list'], $s['pos']);
     while (true) {
@@ -12571,7 +12649,7 @@ function fm_zip_pack(&$s, $f, $deadline)
             if ($type === 'd') {
                 $st = @stat($abs);
                 $e = fm_zip_entry($rel . '/', 040000 | ($st ? $st['mode'] & 0777 : 0755), $st ? $st['mtime'] : time(), 0, $s['zip']);
-                if (!$put('zip', fm_zip_header($e, false)) || !$put('cd', fm_zip_header($e, true))) return 'full';
+                if (!$put('zip', $head($e)) || ($zip && !$put('cd', fm_zip_header($e, true)))) return 'full';
                 $s['entries']++;
                 continue;
             }
@@ -12585,7 +12663,7 @@ function fm_zip_pack(&$s, $f, $deadline)
             $st = fstat($in);
             $e = fm_zip_entry($rel, 0100000 | ($st['mode'] & 0777), $st['mtime'], $st['size'], $s['zip']);
             if ($deflate && $e['size'] > 0 && !preg_match($packed, $rel)) $e['method'] = 8;
-            if (!$put('zip', fm_zip_header($e, false))) return 'full';
+            if (!$put('zip', $head($e))) return 'full';
             $s['cur'] = $e;
         }
         if (!$in || fseek($in, $s['cur']['pos']) !== 0) {
@@ -12603,13 +12681,13 @@ function fm_zip_pack(&$s, $f, $deadline)
         }
         $e = &$s['cur'];
         $z = $e['method'] === 8 ? deflate_init(ZLIB_ENCODING_RAW, array('level' => 6)) : null;
-        $crc = hash_init('crc32b');
+        $crc = $zip ? hash_init('crc32b') : null;
         $len = 0;
         $stop = '';
         while ($e['pos'] < $e['size'] && $stop === '') {
             $data = @fread($in, min(524288, $e['size'] - $e['pos']));
             if (!is_string($data) || $data === '') break; // became shorter meanwhile: what was read counts
-            hash_update($crc, $data);
+            if ($crc) hash_update($crc, $data);
             $len += strlen($data);
             $e['pos'] += strlen($data);
             $stop = fm_zip_pause($f['state'], $deadline);
@@ -12620,7 +12698,7 @@ function fm_zip_pack(&$s, $f, $deadline)
         }
         fclose($in);
         if ($stop === 'cancelled') return $stop;
-        $e['crc'] = fm_crc32_combine($e['crc'], hexdec(hash_final($crc)), $len);
+        if ($crc) $e['crc'] = fm_crc32_combine($e['crc'], hexdec(hash_final($crc)), $len);
         $rest = $stop !== '' && $e['pos'] < $e['size'];
         if ($z && !$rest) {
             $data = deflate_add($z, '', ZLIB_FINISH);
@@ -12628,10 +12706,16 @@ function fm_zip_pack(&$s, $f, $deadline)
             if (!$put('zip', $data)) return 'full';
         }
         if ($rest) return '';
-        // complete: now the sizes and checksum are known, fill them in at the front
-        $head = fm_zip_header($e, false);
-        if (fseek($f['zip'], $e['off']) !== 0 || @fwrite($f['zip'], $head) !== strlen($head) || fseek($f['zip'], $s['zip']) !== 0) return 'full';
-        if (!$put('cd', fm_zip_header($e, true))) return 'full';
+        // complete: now the sizes and checksum are known, fill them in at the front (TAR: only when the file became shorter)
+        if (!$zip && $e['pos'] % 512 && !$put('zip', str_repeat("\0", 512 - $e['pos'] % 512))) return 'full';
+        if ($zip || $e['pos'] !== $e['size']) {
+            $front = $e;
+            $front['size'] = $e['pos'];
+            $front = $zip ? $head($e) : substr($head($front), -512);
+            $at = $zip ? $e['off'] : $e['off'] + strlen($head($e)) - 512;
+            if (fseek($f['zip'], $at) !== 0 || @fwrite($f['zip'], $front) !== strlen($front) || fseek($f['zip'], $s['zip']) !== 0) return 'full';
+        }
+        if ($zip && !$put('cd', fm_zip_header($e, true))) return 'full';
         $s['entries']++;
         $s['done']++;
         $s['done_bytes'] += $e['pos'];
@@ -12640,8 +12724,8 @@ function fm_zip_pack(&$s, $f, $deadline)
     }
 }
 
-/** Step 3: add the index and give the archive its name. Returns array(name, '') or array('', reason) */
-function fm_zip_finish($s, $f)
+/** Step 3: add the index and give the archive its name. Returns array(name, '') or array('', reason); a download is only marked ready */
+function fm_zip_finish(&$s, $f)
 {
     $start = $s['zip'];
     $size = $s['cd'] - strlen(fm_zip_head_line());
@@ -12650,18 +12734,25 @@ function fm_zip_finish($s, $f)
     fseek($f['cd'], strlen(fm_zip_head_line()));
     if (@stream_copy_to_stream($f['cd'], $f['zip']) !== $size) return array('', 'full');
     $end = '';
-    if ($n >= 0xFFFF || $size >= 0xFFFFFFFF || $start >= 0xFFFFFFFF) {
+    if ($s['fmt'] === 'tar') {
+        $end = str_repeat("\0", 1024 + (10240 - ($start + 1024) % 10240) % 10240); // two empty blocks, filled up to a full record
+    } elseif ($n >= 0xFFFF || $size >= 0xFFFFFFFF || $start >= 0xFFFFFFFF) {
         $end = "PK\x06\x06" . pack('PvvVVPPPP', 44, 0x32D, 45, 0, 0, $n, $n, $size, $start) . "PK\x06\x07" . pack('VPV', 0, $start + $size, 1);
     }
-    $end .= "PK\x05\x06" . pack('vvvvVVv', 0, 0, min($n, 0xFFFF), min($n, 0xFFFF), min($size, 0xFFFFFFFF), min($start, 0xFFFFFFFF), 0);
+    if ($s['fmt'] === 'zip') $end .= "PK\x05\x06" . pack('vvvvVVv', 0, 0, min($n, 0xFFFF), min($n, 0xFFFF), min($size, 0xFFFFFFFF), min($start, 0xFFFFFFFF), 0);
     if (@fwrite($f['zip'], $end) !== strlen($end) || !@fflush($f['zip'])) return array('', 'full');
     $st = fstat($f['zip']);
     if ($st['size'] !== $start + $size + strlen($end)) return array('', 'full');
     clearstatcache();
     if (!is_file($f['state'])) return array('', 'cancelled');
+    if ($s['get']) {
+        $s['phase'] = 'ready';
+        $s['zip'] = $st['size'];
+        return array('', '');
+    }
     // take the name first, so an archive made in the same second isn't replaced
     for ($i = 1; $i < 100; $i++) {
-        $name = $s['base'] . ($i > 1 ? '-' . $i : '') . '.zip';
+        $name = $s['base'] . ($i > 1 ? '-' . $i : '') . '.' . $s['fmt'];
         $to = $s['dir'] . '/' . $name;
         if (file_exists($to) || is_link($to)) continue;
         $hold = @fopen($to, 'x');
@@ -15412,7 +15503,7 @@ function fm_show_theme_css()
                 max-width: 480px;
             }
 
-            /* ---- ZIP being made: progress ---- */
+            /* ---- archive being made: progress ---- */
             .fm-zip-head,
             .fm-zip-facts {
                 display: flex;
@@ -24514,12 +24605,12 @@ function fm_show_header_login()
                 </div>
             </div>
 
-            <!-- ZIP being made -->
+            <!-- Archive being made (Zip, Tar, Download) -->
             <div class="modal modal-alert modal-band modal-zip" data-bs-backdrop="static" data-bs-keyboard="false" tabindex="-1" role="dialog" aria-labelledby="zip-run-title" id="zip-run-modal" data-bs-theme="<?php echo FM_THEME; ?>">
                 <div class="modal-dialog modal-dialog-centered" role="document">
                     <div class="modal-content rounded-3 shadow">
                         <div class="fm-modal-band">
-                            <span class="fm-band-icon"><i class="fa fa-file-archive-o" aria-hidden="true"></i></span>
+                            <span class="fm-band-icon"><i id="zip-run-icon" class="fa fa-file-archive-o" aria-hidden="true"></i></span>
                             <h5 id="zip-run-title">Creating ZIP</h5>
                         </div>
                         <div class="modal-body p-4">
@@ -24833,6 +24924,16 @@ function fm_show_header_login()
             // stopped when the server answers with the matching "fm_dl_done" cookie
             function fm_download_selected(btn) {
                 if (btn.classList.contains('is-busy')) return;
+                if (<?php echo PHP_INT_SIZE >= 8 ? 'true' : 'false' ?>) {
+                    if (fmZip.on) return; // still at it
+                    var names = get_checkboxes().filter(function(cb) {
+                        return cb.checked;
+                    }).map(function(cb) {
+                        return cb.value;
+                    });
+                    if (names.length) fm_zip_start(names, 'download');
+                    return;
+                }
                 var token = Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
                 document.getElementById('fm-dl-token').value = token;
                 var icon = btn.querySelector('i'), label = btn.querySelector('span'), oldLabel = label.textContent;
@@ -25433,9 +25534,9 @@ function fm_show_header_login()
                     $('<li>').addClass('list-group-item py-1').append(fm_file_badge(name, fm_row_is_folder(name))).append($('<span>').text(name)).appendTo('#bulk-confirm-list');
                 });
                 $('#bulk-confirm-ok').off('click').on('click', function() {
-                    if (type === 'zip' && <?php echo PHP_INT_SIZE >= 8 ? 'true' : 'false' ?>) {
+                    if ((type === 'zip' || type === 'tar') && <?php echo PHP_INT_SIZE >= 8 ? 'true' : 'false' ?>) {
                         $('#bulk-confirm-modal').one('hidden.bs.modal', function() {
-                            fm_zip_start(selected);
+                            fm_zip_start(selected, type);
                         }).modal('hide');
                         return;
                     }
@@ -25447,8 +25548,13 @@ function fm_show_header_login()
                 return false;
             }
 
-            // ---- ZIP in steps: the server packs for about 3 s per request and says how far it is ----
-            var fmZip = {id: '', on: false, names: [], fails: 0, t0: 0};
+            // ---- Zip, Tar and Download in steps: the server packs for about 3 s per request and says how far it is ----
+            var fmZip = {id: '', on: false, fails: 0, t0: 0};
+            const fmZipLooks = {
+                zip: {cls: 'modal-zip', icon: 'fa-file-archive-o', title: 'Creating ZIP', name: 'ZIP'},
+                tar: {cls: 'modal-tar', icon: 'fa-archive', title: 'Creating TAR', name: 'TAR'},
+                download: {cls: 'modal-download', icon: 'fa-download', title: 'Preparing download', name: 'Download'}
+            };
 
             function fm_zip_form(data) {
                 var fd = new FormData();
@@ -25476,17 +25582,24 @@ function fm_show_header_login()
                 $('#zip-run-retry').prop('hidden', !retry);
             }
 
-            function fm_zip_start(names) {
-                fmZip = {id: '', on: true, names: names, fails: 0, t0: 0};
+            function fm_zip_start(names, kind) {
+                var look = fmZipLooks[kind];
+                fmZip = {id: '', on: true, kind: kind, name: look.name, fails: 0, t0: 0};
+                $('#zip-run-modal').removeClass('modal-zip modal-tar modal-download').addClass(look.cls);
+                $('#zip-run-icon').attr('class', 'fa ' + look.icon);
+                $('#zip-run-title').text(look.title);
                 $('#zip-run-what').text('Listing the files…');
                 $('#zip-run-pct, #zip-run-facts, #zip-run-left, #zip-run-at').text('');
                 $('#zip-run-bar').css('width', '');
                 $('#zip-run-track').addClass('is-busy').removeAttr('aria-valuenow');
                 $('#zip-run-cancel').prop('disabled', false).text('<?php echo lng('Cancel') ?>');
                 fm_zip_note('');
-                $('#zip-run-modal').modal('show');
                 var job = fmZip;
-                fm_zip_post({op: 'start', count: names.length, 'file[]': names}, function(r) {
+                // a small download is ready at once: don't flash the dialog for it
+                job.show = setTimeout(function() {
+                    $('#zip-run-modal').modal('show');
+                }, kind === 'download' ? 500 : 0);
+                fm_zip_post({op: 'start', kind: kind, count: names.length, 'file[]': names}, function(r) {
                     if (r.id) job.id = r.id;
                     fm_zip_got(job, r);
                 }, function(msg) {
@@ -25524,8 +25637,26 @@ function fm_show_header_login()
                     return;
                 }
                 job.on = false;
+                if (r.ready) return fm_zip_fetch(job, r);
                 $('#zip-run-cancel').prop('disabled', true);
                 window.location.reload();
+            }
+
+            // the download is packed: the browser fetches it like any file, and the page stays as it is
+            function fm_zip_fetch(job, r) {
+                clearTimeout(job.show);
+                $('<form method="post" hidden>').attr('action', window.location.pathname + window.location.search)
+                    .append($('<input type="hidden" name="archive_get">').val(job.id), $('<input type="hidden" name="token">').val(window.csrf))
+                    .appendTo('body').trigger('submit').remove();
+                job.id = '';
+                if (r.missed) {
+                    $('#zip-run-modal').modal('show');
+                    $('#zip-run-cancel').text('Close');
+                    fm_zip_note(r.missed === 1 ? '1 item was left out, because it is gone or could not be read.' : fm_num(r.missed) + ' items were left out, because they are gone or could not be read.');
+                    return;
+                }
+                $('#zip-run-modal').modal('hide');
+                toast('Download started');
             }
 
             function fm_zip_show(job, r) {
@@ -25552,6 +25683,8 @@ function fm_show_header_login()
             function fm_zip_failed(job, msg, retry) {
                 if (!job.on) return;
                 job.on = false;
+                clearTimeout(job.show);
+                $('#zip-run-modal').modal('show');
                 $('#zip-run-what').text('Stopped');
                 $('#zip-run-track').removeClass('is-busy');
                 $('#zip-run-left').text('');
@@ -25571,7 +25704,7 @@ function fm_show_header_login()
             function fm_zip_cancel() {
                 var job = fmZip, was = job.on, close = function() {
                     $('#zip-run-modal').modal('hide');
-                    if (was) toast('ZIP cancelled. Nothing was left behind.');
+                    if (was) toast(job.name + ' cancelled. Nothing was left behind.');
                 };
                 job.on = false;
                 if (!job.id) return close();
@@ -25580,7 +25713,7 @@ function fm_show_header_login()
                 fm_zip_post({op: 'cancel', id: job.id}, close, function() {
                     was = false;
                     close();
-                    toast('ZIP stopped. The server could not be told; the unfinished file is removed later.', 'error');
+                    toast(job.name + ' stopped. The server could not be told; the unfinished file is removed later.', 'error');
                 });
                 job.id = '';
             }

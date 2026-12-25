@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.0.18 — Tar and Download in steps, with progress
+
+New
+- **Tar** and **Download** (several items as one zip) now pack in short steps with a progress bar, Cancel and resume, like Zip since 1.0.17. Big folders no longer end in "504 Gateway Time-out" or at PHP's time limit.
+  - Download: the zip is built in the server's temp folder, readable only by the web server's user, and removed once it is sent (or after an hour, when the next archive is started, if nobody fetched it). Only the account that started it can fetch it. Small downloads start at once, without the progress window. Read-only accounts can still download.
+  - Tar: paths longer than 100 characters, which made Tar fail before, and files over 8 GB now work.
+
+Good to know
+- Extracting a .tar inside the app can leave out an empty subfolder. That comes from PHP's own extractor, as before; the archive does contain the folder, and `tar -xf` restores it.
+- Needs 64-bit PHP and JavaScript. Without them, both work in one request as before.
+
 ## 1.0.17 — ZIP of big folders in steps, with progress
 
 New
